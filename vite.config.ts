@@ -5,6 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { defineConfig, type Plugin, type ViteDevServer } from "vite";
 import { vitePluginManusRuntime } from "vite-plugin-manus-runtime";
+import { applySyncCors } from "./server/syncCors";
+import { releaseBuildPlugin } from "./scripts/release-build";
 
 // =============================================================================
 // Manus Debug Collector - Vite Plugin
@@ -156,8 +158,10 @@ function refreshApiPlugin(): Plugin {
     name: "teaching-plan-refresh-api",
     configureServer(server: ViteDevServer) {
       server.middlewares.use("/api/refresh", async (req, res) => {
+        res.setHeader("Cache-Control", "no-store");
+        if (applySyncCors(req, res, req.originalUrl || `/api/refresh${req.url}`, `http://${req.headers.host}`)) return;
         try {
-          const { handleRefresh, actionFromPath } = await import("./server/refreshEngine");
+          const { handleRefreshRequest, actionFromPath } = await import("./server/refreshEngine");
           const action = actionFromPath((req.url || "").split("?")[0]);
           if (!action) {
             res.statusCode = 404;
@@ -165,7 +169,7 @@ function refreshApiPlugin(): Plugin {
             res.end(JSON.stringify({ ok: false, error: "unknown_action" }));
             return;
           }
-          const { status, json } = await handleRefresh(action);
+          const { status, json } = await handleRefreshRequest({ action, method: req.method || "GET", token: (req.headers["x-sync-token"] as string) || null });
           res.statusCode = status;
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify(json));
@@ -185,11 +189,11 @@ function syncApiPlugin(): Plugin {
     name: "timetable-sync-api",
     configureServer(server: ViteDevServer) {
       server.middlewares.use("/api/sync", async (req, res) => {
+        res.setHeader("Cache-Control", "no-store");
+        if (applySyncCors(req, res, req.originalUrl || `/api/sync${req.url}`, `http://${req.headers.host}`)) return;
         try {
-          const { handleSync, normalizeSyncPath } = await import("./server/syncApi");
-          const remote = req.socket.remoteAddress || "";
-          const isLocal =
-            remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+          const { handleSync, normalizeSyncPath, isLocalBootstrapRequest } = await import("./server/syncApi");
+          const isLocal = isLocalBootstrapRequest(req.socket.remoteAddress, req.headers);
           const { status, json } = await handleSync({
             method: req.method || "GET",
             pathname: normalizeSyncPath(req.originalUrl || req.url || ""),
@@ -232,6 +236,8 @@ function driveApiPlugin(): Plugin {
     name: "timetable-drive-api",
     configureServer(server: ViteDevServer) {
       server.middlewares.use("/api/drive", async (req, res) => {
+        res.setHeader("Cache-Control", "no-store");
+        if (applySyncCors(req, res, req.originalUrl || `/api/drive${req.url}`, `http://${req.headers.host}`)) return;
         try {
           const { handleDriveApi, normalizeDrivePath } = await import("./server/driveApi");
           const url = new URL(req.originalUrl || req.url || "", "http://localhost");
@@ -261,7 +267,19 @@ function driveApiPlugin(): Plugin {
   };
 }
 
-const plugins = [react(), tailwindcss(), jsxLocPlugin(), vitePluginManusRuntime(), vitePluginManusDebugCollector(), refreshApiPlugin(), syncApiPlugin(), driveApiPlugin()];
+const accountAndReadingApi: Plugin = {
+  name: "account-and-reading-api",
+  configureServer(server) {
+    server.middlewares.use("/api/local-phone", async (req, res) => (await import("./server/localPhone")).localPhone(req, res));
+    server.middlewares.use("/api/account", async (req, res) => (await import("./server/accountHttp")).accountHttp(req, res));
+    server.middlewares.use("/api/ai/openai", async (req, res) => (await import("./server/personalOpenAI")).handlePersonalOpenAI(req, res));
+    server.middlewares.use("/api/local-ai", async (req, res) => (await import("./server/localAiMiddleware")).localAiMiddleware(req, res));
+  },
+};
+
+const plugins = [accountAndReadingApi, react(), tailwindcss(), releaseBuildPlugin(),
+  ...(process.env.NODE_ENV !== "production" && process.env.TIMETABLE_DEV_RECORDING === "1" ? [jsxLocPlugin(), vitePluginManusRuntime(), vitePluginManusDebugCollector()] : []),
+  refreshApiPlugin(), syncApiPlugin(), driveApiPlugin()];
 
 export default defineConfig({
   plugins,
@@ -279,6 +297,7 @@ export default defineConfig({
   build: {
     outDir: path.resolve(import.meta.dirname, "dist/public"),
     emptyOutDir: true,
+    copyPublicDir: false,
     rollupOptions: {
       output: {
         // ファイル内容に基づくハッシュでキャッシュバスターを防ぐ
@@ -289,6 +308,9 @@ export default defineConfig({
     },
   },
   server: {
+    // Token APIs install their own exact-origin policy; Vite's localhost CORS
+    // otherwise answers OPTIONS before those handlers can enforce the allowlist.
+    cors: false,
     port: 3000,
     strictPort: false, // Will find next available port if 3000 is busy
     host: true,

@@ -1,3 +1,8 @@
+import { AiReadingPanel } from "@/components/AiReadingPanel";
+import { ReadingPreview } from "@/components/ReadingPreview";
+import { checkScheduleOp, mergePeriodReading, readPeriodTimes, readWeekdays, readingPrompt, weekReadingOps } from "@/lib/aiReading";
+import { isValidScheduleDate } from "@/lib/timetableSettings";
+import { validateOperationTargets } from "@/lib/timetableMutations";
 // Design: Swiss Grid × Japanese Functional Design
 // LLMImportDialog: LLM連携による画像からの時間割・時程表・年間予定表読み取り支援ダイアログ
 
@@ -28,7 +33,7 @@ import {
 } from "@/lib/llmImport";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
-import { applyOverrides } from "@/lib/timetable";
+import { applyOverrides, formatDate } from "@/lib/timetable";
 import type { OverrideOp, DailyEvent } from "@/lib/timetable";
 import { nanoid } from "nanoid";
 import { useLanguage, type TranslationKey } from "@/contexts/LanguageContext";
@@ -41,51 +46,13 @@ interface LLMImportDialogProps {
   mode?: LLMImportMode;
 }
 
-// ─── 時程表JSONのパース ───────────────────────────────────────────
-function parsePeriodTimesJSON(json: string): {
-  periodTimes?: Record<number, { start: string; end: string }>;
-  periodTimesByDay?: Record<string, Record<number, { start: string; end: string }>>;
-} | null {
-  try {
-    const parsed = JSON.parse(json);
-    const mode = parsed.mode ?? "shared";
-    const shared = parsed.shared as Record<string, { start: string; end: string }> | undefined;
-    const byDay = parsed.by_day as Record<string, Record<string, { start: string; end: string }>> | undefined;
-
-    if (!shared) return null;
-
-    // shared → Record<number, {start, end}>
-    const periodTimes: Record<number, { start: string; end: string }> = {};
-    for (const [k, v] of Object.entries(shared)) {
-      const n = parseInt(k);
-      if (!isNaN(n) && v?.start && v?.end) periodTimes[n] = { start: v.start, end: v.end };
-    }
-
-    if (mode === "by_day" && byDay) {
-      const periodTimesByDay: Record<string, Record<number, { start: string; end: string }>> = {};
-      for (const [day, dayData] of Object.entries(byDay)) {
-        periodTimesByDay[day] = {};
-        for (const [k, v] of Object.entries(dayData)) {
-          const n = parseInt(k);
-          if (!isNaN(n) && v?.start && v?.end) periodTimesByDay[day][n] = { start: v.start, end: v.end };
-        }
-      }
-      return { periodTimes, periodTimesByDay };
-    }
-
-    return { periodTimes };
-  } catch {
-    return null;
-  }
-}
-
 // ─── 年間予定表JSONのパース（v91: events + ops 2層構造） ───────────────────────
 interface ParsedSchedule {
   ops: OverrideOp[];
   events: Array<{ date: string; event: DailyEvent }>;
 }
 
-function parseScheduleJSON(json: string): ParsedSchedule | null {
+function parseScheduleJSON(json: string, includeOps: boolean): ParsedSchedule | null {
   try {
     const parsed = JSON.parse(json);
     // events: 旧形式（events配列なし）でも動作するように optional
@@ -95,11 +62,12 @@ function parseScheduleJSON(json: string): ParsedSchedule | null {
     // events パース：YYYY-MM-DD形式・空titleを除外、テンプレ用プレースホルダ"YYYY-MM-DD"も除外
     const events: Array<{ date: string; event: DailyEvent }> = [];
     for (const e of rawEvents) {
-      if (typeof e !== "object" || e === null) continue;
+      if (typeof e !== "object" || e === null) return null;
       const obj = e as Record<string, unknown>;
       const date = typeof obj.date === "string" ? obj.date : "";
       const title = typeof obj.title === "string" ? obj.title.trim() : "";
-      if (!date || !title) continue;
+      if (date === "YYYY-MM-DD") continue;
+      if (!isValidScheduleDate(date) || !title) return null;
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue; // テンプレ"YYYY-MM-DD"は弾く
       // 旧カテゴリ名のフォールバック互換（drill→student, meeting→work）
       let rawCat = typeof obj.category === "string" ? obj.category.trim() : "";
@@ -123,12 +91,8 @@ function parseScheduleJSON(json: string): ParsedSchedule | null {
 
     // ops パース：date がテンプレ"YYYY-MM-DD"のものは除外
     const ops: OverrideOp[] = [];
-    for (const op of rawOps) {
-      if (typeof op !== "object" || op === null) continue;
-      const o = op as Record<string, unknown>;
-      if (typeof o.op !== "string" || typeof o.date !== "string") continue;
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(o.date)) continue;
-      ops.push(op as OverrideOp);
+    if (includeOps) for (const op of rawOps) {
+      if (op?.date !== "YYYY-MM-DD") ops.push(checkScheduleOp(op));
     }
 
     if (events.length === 0 && ops.length === 0) return null;
@@ -153,11 +117,7 @@ function isDuplicateTitle(a: string, b: string): boolean {
   return na.includes(nb) || nb.includes(na);
 }
 
-// applyOps() は「今回のimport分だけ」ではなく累積ops全体に対するauditを返すため、
-// 末尾から submittedCount 件を「今回渡したopsに対応する結果」とみなして判定する。
-// （applyOverridesは渡されたopsを順番に処理してauditに積むため、末尾が今回分になる。
-//   date not foundやclear_period_classは必ず1件のaudit entryを積むため、通常のケースでは
-//   この対応関係は正確に成立する）
+// Context returns results for this batch only; class operations come last.
 function countFailedOps(audit: { level: "info" | "warn" | "error" }[], submittedCount: number): number {
   if (submittedCount === 0) return 0;
   return audit.slice(-submittedCount).filter(a => a.level === "warn" || a.level === "error").length;
@@ -186,10 +146,13 @@ type ApplyTargetScope = "active" | "all";
 
 export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMImportDialogProps) {
   const {
-    semester, updateSettings, applyOps, effectiveEntries,
-    currentFile, activeSemesterIndex, applyOpsToSemester, findSemesterIndexForDate,
+    semester, updatePeriodTimes, applyOps, effectiveEntries,
+    currentFile, activeSemesterIndex, applyOpsToSemester, findSemesterIndexForDate, currentWeekMonday, classList,
   } = useTimetable();
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
+  const ja = language === "ja";
+  const homeroom = currentFile?.meta.mode === "homeroom";
+  const [weekDate, setWeekDate] = useState("");
   const lf = (key: TranslationKey, vars: Record<string, string | number> = {}) => {
     let s: string = t(key);
     for (const [k, v] of Object.entries(vars)) s = s.split(`{${k}}`).join(String(v));
@@ -239,6 +202,7 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
   // ダイアログが開くたびにmodeに合わせてactiveModeをリセット
   useEffect(() => {
     if (open) {
+      setWeekDate(formatDate(currentWeekMonday));
       setActiveMode(mode);
       setImportJson("");
       setParseError(null);
@@ -247,7 +211,7 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
       setCopiedTemplate(false);
       setPendingPlan(null);
     }
-  }, [open, mode]);
+  }, [open, mode, currentWeekMonday]);
 
   if (!semester) return null;
 
@@ -306,33 +270,29 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
     }
 
     if (activeMode === "timetable") {
-      // 時間割インポートはPatchImportDialogへ誘導（複雑なため）
-      // ここでは簡易パース確認のみ
       try {
-        JSON.parse(importJson);
-        toast.info(t("llm.infoTimetableChecked"));
+        const grid = readWeekdays(JSON.parse(importJson).weekdays, homeroom ? undefined : classList);
+        if (homeroom && !semester?.homeroomClass) throw new Error("学校設定で担任クラスを指定してください。");
+        const ops = weekReadingOps(grid, weekDate, homeroom ? semester?.homeroomClass : undefined);
+        const issues = validateOperationTargets(effectiveEntries, ops, semester);
+        if (issues.length) throw new Error(issues[0].message);
+        const audit = applyOps(ops, ja ? "週間時間割の読み取り" : "Weekly timetable import");
+        const failed = audit.find(a => a.level !== "info");
+        if (failed) throw new Error(failed.message);
+        toast.success(ja ? ops.length + "コマに反映しました" : "Applied " + ops.length + " lessons");
         setImportSuccess(true);
-      } catch {
-        setParseError(t("llm.errJsonFormat"));
-      }
+        setImportJson("");
+      } catch (error) { setParseError(error instanceof Error ? error.message : t("llm.errJsonFormat")); }
     } else if (activeMode === "period_times") {
-      const result = parsePeriodTimesJSON(importJson);
-      if (!result) {
-        setParseError(t("llm.errPeriodTimesFormat"));
-        return;
-      }
-      const newSemester = {
-        ...semester,
-        ...(result.periodTimes ? { periodTimes: result.periodTimes } : {}),
-        ...(result.periodTimesByDay ? { periodTimesByDay: result.periodTimesByDay } : {}),
-      };
-      updateSettings(newSemester);
+      try {
+        updatePeriodTimes(mergePeriodReading(semester ?? {}, readPeriodTimes(JSON.parse(importJson))));
+      } catch (error) { setParseError(error instanceof Error ? error.message : t("llm.errPeriodTimesFormat")); return; }
       toast.success(t("llm.okPeriodTimesUpdated"));
       setImportSuccess(true);
       setImportJson("");
     } else {
       // schedule mode (v106 Phase D: スコープ/モード/重複チェック, v109: 学期別グルーピング)
-      const parsed = parseScheduleJSON(importJson);
+      const parsed = parseScheduleJSON(importJson, scheduleScope === "with_ops");
       if (!parsed) {
         setParseError(t("llm.errScheduleFormat"));
         return;
@@ -343,6 +303,23 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
 
       if (parsed.events.length === 0 && classOpsAll.length === 0) {
         setParseError(t("llm.errNothingToApply"));
+        return;
+      }
+
+      // Reject invalid destinations before touching any semester or clearing the pasted JSON.
+      const incomingOps: OverrideOp[] = [
+        ...parsed.events.map(({ date, event }) => ({ op: "add_day_event" as const, date, event })),
+        ...classOpsAll,
+      ];
+      const errors = Array.from(new Set(incomingOps.map(op => resolveSemIdx(op.date)))).flatMap(index => {
+        const target = currentFile?.semesters?.[index];
+        const entries = index === activeSemesterIndex ? effectiveEntries : target?.base ?? [];
+        const targetMeta = index === activeSemesterIndex ? semester : target?.semester;
+        return validateOperationTargets(entries, incomingOps.filter(op => resolveSemIdx(op.date) === index), targetMeta);
+      });
+      if (errors.length > 0) {
+        setParseError(errors[0].message);
+        toast.error(errors[0].message);
         return;
       }
 
@@ -450,7 +427,7 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
       setImportJson("");
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeMode, importJson, semester, updateSettings, applyOps, applyOpsToSemester, effectiveEntries, scheduleScope, scheduleMode, overwriteAll, t, applyTargetScope, hasMultipleSemesters, currentFile, activeSemesterIndex, getExistingEventsForSemester, resolveSemIdx]);
+  }, [activeMode, importJson, homeroom, classList, weekDate, ja, semester, updatePeriodTimes, applyOps, applyOpsToSemester, effectiveEntries, scheduleScope, scheduleMode, overwriteAll, t, applyTargetScope, hasMultipleSemesters, currentFile, activeSemesterIndex, getExistingEventsForSemester, resolveSemIdx]);
 
   // v106 Phase D: 重複確認ダイアログから最終適用（v109: 学期別に適用）
   const applyPendingPlan = useCallback(() => {
@@ -476,6 +453,8 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
       const all = [...auto, ...dupAdd, ...cls];
       if (all.length === 0) continue;
       const audit = applyOpsToSemester(semIdx, all, "年間予定表LLMインポート（追記・重複確認済み）");
+      const rejected = audit.find(item => item.level === "error");
+      if (rejected) { toast.error(rejected.message); return; }
       const fail = countFailedOps(audit, cls.length);
       totalAdded += auto.length + dupAdd.length;
       totalClassOk += cls.length - fail;
@@ -550,6 +529,7 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
             <button
               key={m}
               onClick={() => {
+                setPendingPlan(null);
                 setActiveMode(m);
                 setImportJson("");
                 setParseError(null);
@@ -577,7 +557,7 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
               <p className="text-xs font-medium mb-1">{t("llm.scopeLabel")}</p>
               <div className="flex gap-2">
                 {([["with_ops", t("llm.scopeWithOps"), t("llm.scopeWithOpsDesc")], ["events_only", t("llm.scopeEventsOnly"), t("llm.scopeEventsOnlyDesc")]] as [ScheduleScope, string, string][]).map(([v, label, desc]) => (
-                  <button key={v} onClick={() => setScheduleScope(v)}
+                  <button key={v} onClick={() => {setPendingPlan(null); setScheduleScope(v);}}
                     title={desc}
                     className={cn(
                       "flex-1 text-left px-2.5 py-1.5 rounded-md border text-xs transition-colors",
@@ -593,7 +573,7 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
               <p className="text-xs font-medium mb-1">{t("llm.modeLabel")}</p>
               <div className="flex gap-2">
                 {([["append", t("llm.modeAppend"), t("llm.modeAppendDesc")], ["overwrite", t("llm.modeOverwrite"), t("llm.modeOverwriteDesc")]] as [ScheduleMode, string, string][]).map(([v, label, desc]) => (
-                  <button key={v} onClick={() => setScheduleMode(v)}
+                  <button key={v} onClick={() => {setPendingPlan(null); setScheduleMode(v);}}
                     title={desc}
                     className={cn(
                       "flex-1 text-left px-2.5 py-1.5 rounded-md border text-xs transition-colors",
@@ -610,7 +590,7 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
                 <p className="text-xs font-medium mb-1">{t("llm.applyTargetLabel")}</p>
                 <div className="flex gap-2">
                   {([["active", t("llm.applyTargetActive"), t("llm.applyTargetActiveDesc")], ["all", t("llm.applyTargetAll"), t("llm.applyTargetAllDesc")]] as [ApplyTargetScope, string, string][]).map(([v, label, desc]) => (
-                    <button key={v} onClick={() => setApplyTargetScope(v)}
+                    <button key={v} onClick={() => {setPendingPlan(null); setApplyTargetScope(v);}}
                       title={desc}
                       className={cn(
                         "flex-1 text-left px-2.5 py-1.5 rounded-md border text-xs transition-colors",
@@ -663,68 +643,35 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
             </div>
           )}
 
-          {/* Step: プロンプトをコピー（JSONテンプレ内包・1本化 J2） */}
-          <div className="flex gap-3">
-            <div className="flex flex-col items-center">
-              <div className="w-6 h-6 rounded-full bg-primary/10 text-primary flex items-center justify-center text-xs font-bold shrink-0">
-                {activeMode === "schedule" && scheduleScope === "with_ops" ? "2" : "1"}
-              </div>
-              <div className="w-px flex-1 bg-border mt-1" />
+          {activeMode === "timetable" && <label className="block text-xs font-medium">
+            {ja ? "反映する週（その週のいずれかの日付）" : "Apply to the week containing this date"}
+            <input type="date" className="ml-2 rounded border bg-background p-1" value={weekDate} onChange={e=>setWeekDate(e.target.value)}/>
+          </label>}
+          {open && <AiReadingPanel key={activeMode} mode={activeMode}
+            onStart={()=>{setImportJson(""); setParseError(null); setImportSuccess(false); setPendingPlan(null);}}
+            prompt={readingPrompt(activeMode, {...semester, classList,
+              ...(activeMode === "schedule" && applyTargetScope === "all" && currentFile?.semesters?.length ? {
+                startDate: currentFile.semesters.map(s=>s.semester.startDate).sort()[0],
+                endDate: currentFile.semesters.map(s=>s.semester.endDate).sort().at(-1)!,
+              } : {})}, homeroom, userRules, scheduleScope === "events_only")}
+            onRead={json=>{setImportJson(json); setPendingPlan(null); setParseError(null); setImportSuccess(false);}}/>}
+          <details className="text-xs text-muted-foreground">
+            <summary className="cursor-pointer">{ja ? "ほかのAIで読み取る・テンプレートを保存" : "Use another AI or save a template"}</summary>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={handleCopyPrompt}>{copiedPrompt ? <Check/> : <Copy/>}{t("llm.copyPromptWithTemplate")}</Button>
+              <Button type="button" variant="outline" size="sm" onClick={handleCopyTemplate}>{copiedTemplate ? <Check/> : <Copy/>}{t("llm.copyTemplateOnly")}</Button>
+              <Button type="button" variant="outline" size="sm" onClick={handleDownloadTemplate}><Download/>{t("llm.download")}</Button>
             </div>
-            <div className="pb-3 flex-1">
-              <p className="text-sm font-medium mb-0.5">{t("llm.stepPromptTitle")}</p>
-              <p className="text-xs text-muted-foreground mb-2">
-                {t("llm.stepPromptDesc")}
-              </p>
-              <Button size="sm" className="gap-1.5 text-xs" onClick={handleCopyPrompt}>
-                {copiedPrompt ? <Check size={12} className="text-white" /> : <Copy size={12} />}
-                {copiedPrompt ? t("llm.copied") : t("llm.copyPromptWithTemplate")}
-              </Button>
-              {/* 上級者向け: JSONテンプレートのみ */}
-              <div className="mt-2 flex items-center gap-2">
-                <span className="text-[10px] text-muted-foreground/60">{t("llm.advanced")}</span>
-                <button onClick={handleCopyTemplate}
-                  className="text-[10px] text-muted-foreground/70 hover:text-foreground hover:underline flex items-center gap-0.5">
-                  {copiedTemplate ? <Check size={9} className="text-green-500" /> : <Copy size={9} />}
-                  {t("llm.copyTemplateOnly")}
-                </button>
-                <button onClick={handleDownloadTemplate}
-                  className="text-[10px] text-muted-foreground/70 hover:text-foreground hover:underline flex items-center gap-0.5">
-                  <Download size={9} />{t("llm.download")}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Step: LLMに渡す */}
-          <div className="flex gap-3">
-            <div className="flex flex-col items-center">
-              <div className="w-6 h-6 rounded-full bg-primary/10 text-primary flex items-center justify-center text-xs font-bold shrink-0">
-                {activeMode === "schedule" && scheduleScope === "with_ops" ? "3" : "2"}
-              </div>
-              <div className="w-px flex-1 bg-border mt-1" />
-            </div>
-            <div className="pb-3 flex-1">
-              <p className="text-sm font-medium mb-0.5">{t("llm.stepPasteTitle")}</p>
-              <p className="text-xs text-muted-foreground">
-                {t("llm.stepPasteDesc")}
-              </p>
-            </div>
-          </div>
-
-          {/* Step: JSONを貼り付けてインポート */}
-          <div className="flex gap-3">
-            <div className="flex flex-col items-center">
-              <div className="w-6 h-6 rounded-full bg-primary/10 text-primary flex items-center justify-center text-xs font-bold shrink-0">
-                {activeMode === "schedule" && scheduleScope === "with_ops" ? "4" : "3"}
-              </div>
-            </div>
-            <div className="flex-1">
-              <p className="text-sm font-medium mb-0.5">{t("llm.stepImportTitle")}</p>
+          </details>
+          <div>
+            <div>
+              <ReadingPreview mode={activeMode} json={importJson} eventsOnly={scheduleScope === "events_only"}/>
               <p className="text-xs text-muted-foreground mb-2">{cfg.importNote}</p>
+              <details className="mb-2 text-xs"><summary className="cursor-pointer">{ja ? "JSONを貼り付け・修正" : "Paste or edit JSON"}</summary>
               <Textarea
                 value={importJson}
                 onChange={(e) => {
+                  setPendingPlan(null);
                   setImportJson(e.target.value);
                   setParseError(null);
                   setImportSuccess(false);
@@ -732,6 +679,7 @@ export function LLMImportDialog({ open, onOpenChange, mode = "timetable" }: LLMI
                 placeholder={cfg.importPlaceholder}
                 className="text-xs font-mono min-h-[80px] resize-none mb-2"
               />
+              </details>
               {parseError && (
                 <div className="flex items-start gap-1.5 text-xs text-red-600 dark:text-red-400 mb-2">
                   <AlertTriangle size={12} className="mt-0.5 shrink-0" />

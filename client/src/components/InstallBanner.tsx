@@ -1,10 +1,10 @@
 // InstallBanner.tsx
-// iOSのSafariで開いた際に「ホーム画面に追加」を案内するバナー
+// 初期画面内で「ホーム画面に追加」を案内するカード
 // - スタンドアロン（PWAとして起動済み）の場合は表示しない
 // - 一度閉じたら7日間は表示しない（localStorage）
 // - iOS Safari以外では表示しない
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { X, Share } from "lucide-react";
 import { useLanguage } from "@/contexts/LanguageContext";
 
@@ -14,9 +14,10 @@ const DISMISS_DAYS = 7;
 function isIosSafari(): boolean {
   if (typeof navigator === "undefined") return false;
   const ua = navigator.userAgent;
-  const isIos = /iphone|ipad|ipod/i.test(ua);
+  const isIos = /iphone|ipad|ipod/i.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   // SafariはChromeやFxのUAを含まない
-  const isSafari = /safari/i.test(ua) && !/crios|fxios|opios|chrome/i.test(ua);
+  const isSafari = /safari/i.test(ua) && !/crios|fxios|opios|edgios|chrome/i.test(ua);
   return isIos && isSafari;
 }
 
@@ -41,17 +42,11 @@ function wasDismissedRecently(): boolean {
 }
 
 export function InstallBanner() {
-  const [visible, setVisible] = useState(false);
-  const { t } = useLanguage();
-
-  useEffect(() => {
-    // iOS Safari かつ スタンドアロンでない かつ 最近閉じていない場合に表示
-    if (isIosSafari() && !isStandalone() && !wasDismissedRecently()) {
-      // 少し遅延させてページ読み込み後に表示
-      const timer = setTimeout(() => setVisible(true), 2000);
-      return () => clearTimeout(timer);
-    }
-  }, []);
+  const [visible, setVisible] = useState(() =>
+    isIosSafari() && !isStandalone() && !wasDismissedRecently()
+  );
+  const { t, language } = useLanguage();
+  const ja = language === "ja";
 
   const handleDismiss = () => {
     try {
@@ -65,9 +60,9 @@ export function InstallBanner() {
   if (!visible) return null;
 
   return (
-    <div
-      className="fixed bottom-0 left-0 right-0 z-[200] mx-3 mb-4 rounded-2xl bg-white shadow-2xl border border-gray-200 overflow-hidden"
-      style={{ boxShadow: "0 8px 32px rgba(0,0,0,0.18)" }}
+    <section
+      aria-label={ja ? "ホーム画面への追加方法" : "Add to Home Screen"}
+      className="rounded-2xl bg-white border border-gray-200 overflow-hidden"
     >
       {/* 上部アクセントライン */}
       <div className="h-1 bg-gradient-to-r from-blue-500 to-indigo-600" />
@@ -77,7 +72,7 @@ export function InstallBanner() {
         <div className="flex items-start justify-between gap-3 mb-3">
           <div className="flex items-center gap-3">
             <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shrink-0 shadow-md">
-              <svg viewBox="0 0 24 24" fill="none" className="w-7 h-7 text-white" stroke="currentColor" strokeWidth="2">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="w-7 h-7 text-white" stroke="currentColor" strokeWidth="2">
                 <rect x="3" y="3" width="7" height="7" rx="1" />
                 <rect x="14" y="3" width="7" height="7" rx="1" />
                 <rect x="3" y="14" width="7" height="7" rx="1" />
@@ -90,11 +85,12 @@ export function InstallBanner() {
             </div>
           </div>
           <button
+            type="button"
             onClick={handleDismiss}
-            className="p-1.5 rounded-full text-gray-400 hover:text-gray-600 hover:bg-gray-100 shrink-0 transition-colors"
-            aria-label="閉じる"
+            className="min-w-11 min-h-11 flex items-center justify-center rounded-full text-gray-500 hover:text-gray-700 hover:bg-gray-100 shrink-0 transition-colors"
+            aria-label={ja ? "インストール案内を7日間非表示" : "Hide installation instructions for 7 days"}
           >
-            <X size={16} />
+            <X size={18} aria-hidden="true" />
           </button>
         </div>
 
@@ -102,10 +98,10 @@ export function InstallBanner() {
         <div className="bg-gray-50 rounded-xl p-3 space-y-2">
           <div className="flex items-center gap-2.5">
             <div className="w-6 h-6 rounded-full bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center shrink-0">1</div>
-            <div className="flex items-center gap-1.5 text-sm text-gray-700">
+            <div className="flex flex-wrap items-center gap-1.5 text-sm text-gray-700">
               <span>{t("install.step1")}</span>
               <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 bg-white border border-gray-300 rounded text-xs font-medium">
-                <Share size={11} className="text-blue-500" />
+                <Share size={11} className="text-blue-500" aria-hidden="true" />
                 <span>{t("install.share")}</span>
               </span>
               <span>{t("install.step1end")}</span>
@@ -121,6 +117,6 @@ export function InstallBanner() {
           </div>
         </div>
       </div>
-    </div>
+    </section>
   );
 }

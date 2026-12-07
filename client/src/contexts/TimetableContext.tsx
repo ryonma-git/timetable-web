@@ -4,7 +4,7 @@
 // Supports: .timetable (native), ZIP (legacy), new file creation
 // Phase 2: 教科管理・モード管理を追加
 
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   AuditEntry,
   ClassStats,
@@ -44,7 +44,16 @@ import {
   importFromZip,
   generateBaseEntries,
   TIMETABLE_FILE_EXT,
+  isTimetableFileName,
 } from "@/lib/timetableFile";
+
+import { activateTimetableSemester, buildTimetableSnapshot, normalizeActiveSemester, removeTimetableSemester, patchTimetablePeriodTimes } from "@/lib/timetableSnapshot";
+import { patchSchoolMetadata, type SchoolMetaPatch } from "@/lib/schoolSettings";
+import { rebuildSemesterSchedule, resizeWeekCycle } from "@/lib/timetableSettings";
+import { LocalSnapshotWriter, saveLocalSnapshot } from "@/lib/localAutosave";
+import { validateTimetableDocument } from "@/lib/timetableValidation";
+import { changeWeekPattern, renameTimetableSubject, toggleTemporaryWeekend, validateOperationTargets } from "@/lib/timetableMutations";
+import { maskClosedDays } from "@/lib/teachingPlanProgress";
 
 // ─── Types ────────────────────────────────────────────────────
 
@@ -70,6 +79,10 @@ interface TimetableContextValue {
   isDirty: boolean;           // unsaved changes
   lastFileSavedAt: Date | null; // 最後に.timetableファイルをダウンロードした日時
   currentFile: TimetableFile | null;
+  currentSnapshot: TimetableFile | null;
+  localSaveStatus: "idle" | "saving" | "saved" | "error" | "conflict";
+  localSavedAt: Date | null;
+  localSaveConflict: boolean;
   loadedFileName: string;
 
   // Semester
@@ -122,7 +135,7 @@ interface TimetableContextValue {
   redo: () => void;
 
   // File Actions
-  loadTimetableFile: (file: TimetableFile) => Promise<void>;
+  loadTimetableFile: (file: TimetableFile, filename?: string, options?: { acceptLocalRevision?: boolean }) => Promise<void>;
   loadFromNativeFile: (file: File) => Promise<{ warnings: string[] }>;
   loadFromZip: (file: File) => Promise<{ warnings: string[]; loadedFiles: string[] }>;
   saveFile: () => void;
@@ -141,7 +154,9 @@ interface TimetableContextValue {
   exportCSV: () => void;
 
   // Settings
-  updateSettings: (newSemester: SemesterMeta, applyFrom?: string, newMode?: TimetableMode, keepOverrides?: boolean) => void;
+  updatePeriodTimes: (patch: Pick<SemesterMeta, "periodTimes" | "periodTimesByDay">) => void;
+  updateSchoolMetadata: (newSemester: SemesterMeta, metaPatch: SchoolMetaPatch) => void;
+  updateSettings: (newSemester: SemesterMeta, applyFrom?: string, newMode?: TimetableMode, keepOverrides?: boolean, metaPatch?: { school?: string; year?: string }) => void;
   /** 特定週のA週/B週を手動上書きする。mondayStr: YYYY-MM-DD, idx: 0=A週 1=B週... nullで上書きをリセット */
   updateWeekPatternOverride: (mondayStr: string, idx: number | null) => void;
   /**
@@ -193,16 +208,32 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
   const [baseEntries, setBaseEntries] = useState<TimetableEntry[]>([]);
   const [effectiveEntries, setEffectiveEntries] = useState<TimetableEntry[]>([]);
   const [pendingOps, setPendingOps] = useState<OverrideOp[]>([]);
-  const [allOps, setAllOps] = useState<OverrideOp[]>([]);
+  const [allOps, setAllOpsState] = useState<OverrideOp[]>([]);
+  const allOpsRef = useRef<OverrideOp[]>(allOps);
+  const setAllOps = useCallback((ops: OverrideOp[]) => {
+    allOpsRef.current = ops;
+    setAllOpsState(ops);
+  }, []);
   const [auditLog, setAuditLog] = useState<AuditEntry[]>([]);
   const [overrideMeta, setOverrideMeta] = useState<Partial<OverrideBundle>>({});
   const [isLoaded, setIsLoaded] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [currentFile, setCurrentFile] = useState<TimetableFile | null>(null);
   const [loadedFileName, setLoadedFileName] = useState("");
+  const [localSaveStatus, setLocalSaveStatus] = useState<"idle" | "saving" | "saved" | "error" | "conflict">("idle");
+  const [localSavedAt, setLocalSavedAt] = useState<Date | null>(null);
+  const [localSaveConflict, setLocalSaveConflict] = useState(false);
+  // Capture before any automatic network request, not after its response arrives.
+  const [initialWriter] = useState(() => {
+    try { return new LocalSnapshotWriter(localStorage); } catch { return null; }
+  });
+  const localWriterRef = useRef<LocalSnapshotWriter | null>(initialWriter);
+  const localDocumentEpoch = useRef(0);
   const [lastFileSavedAt, setLastFileSavedAt] = useState<Date | null>(() => {
-    const v = localStorage.getItem(LS_LAST_SAVED_KEY);
-    return v ? new Date(v) : null;
+    try {
+      const v = localStorage.getItem(LS_LAST_SAVED_KEY);
+      return v ? new Date(v) : null;
+    } catch { return null; }
   });
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("grid");
@@ -245,28 +276,28 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
   // Multi-semester state
   const [activeSemesterIndex, setActiveSemesterIndexState] = useState(0);
 
-  // Per-week weekend overrides (temporary Saturday/Sunday classes)
-  const [weekendOverrides, setWeekendOverrides] = useState<Record<string, { saturday?: boolean; sunday?: boolean }>>({});
+  const currentSnapshot = useMemo(() => {
+    if (!currentFile) return null;
+    const hasLiveEdits = allOps !== currentFile.ops || baseEntries !== currentFile.base;
+    return buildTimetableSnapshot(currentFile, { base: baseEntries, ops: allOps, activeSemesterIndex },
+      hasLiveEdits ? new Date().toISOString() : currentFile.meta.updatedAt);
+  }, [currentFile, baseEntries, allOps, activeSemesterIndex]);
 
+  // Temporary school days belong to the document, so reload/sync/rebuild preserve them.
+  const weekendOverrides = currentFile?.semester?.weekendOverrides ?? {};
   const toggleWeekendDay = useCallback((weekMonday: string, day: 'saturday' | 'sunday') => {
-    setWeekendOverrides(prev => {
-      const current = prev[weekMonday] ?? {};
-      const key = day === 'saturday' ? 'saturday' : 'sunday';
-      return { ...prev, [weekMonday]: { ...current, [key]: !current[key] } };
-    });
-  }, []);
-  // ─── Stats ────────────────────────────────────────────
-  // 祝日マスクを適用した時数計算用エントリ（祝日日のコマはclass=nullにする）
-  const holidayDates = new Set(
-    (currentFile?.semester?.holidays ?? []).map(h => typeof h === 'string' ? h : h.date)
-  );
-  const statsEntries = holidayDates.size > 0
-    ? effectiveEntries.map(entry =>
-        holidayDates.has(entry.date)
-          ? { ...entry, periods: entry.periods.map(p => ({ ...p, class: null, subject: null })) }
-          : entry
-      )
-    : effectiveEntries;
+    if (!currentSnapshot?.semester) return;
+    const next = toggleTemporaryWeekend(baseEntries, allOpsRef.current, currentSnapshot.semester, weekMonday, day);
+    const file = { ...currentSnapshot, ...next,
+      semesters: currentSnapshot.semesters?.map((item, i) => i === activeSemesterIndex ? { ...item, ...next } : item),
+      meta: { ...currentSnapshot.meta, updatedAt: new Date().toISOString() } };
+    const result = applyOverrides(next.base, next.ops);
+    setCurrentFile(file); setBaseEntries(next.base); setAllOps(next.ops);
+    setEffectiveEntries(result.effective); setAuditLog(result.audit);
+    setPendingOps([]); setUndoStack([]); setRedoStack([]); setIsDirty(true);
+  }, [currentSnapshot, baseEntries, activeSemesterIndex]);
+
+  const statsEntries = useMemo(() => maskClosedDays(effectiveEntries, currentFile?.semester?.holidays ?? []), [effectiveEntries, currentFile?.semester?.holidays]);
   const classStats = calcClassStats(statsEntries, asOfDate);
   const subjectStats = calcSubjectStats(statsEntries, asOfDate);
 
@@ -296,8 +327,30 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
     audit: AuditEntry[],
     filename: string,
     dirty = false,
+    acceptLocalRevision = true,
   ) => {
+    // Opening/importing/restoring a document is the explicit point at which this
+    // tab accepts the current saved copy as its baseline. Ordinary edits cannot
+    // silently accept another tab's revision.
+    if (!acceptLocalRevision) {
+      const writer = localWriterRef.current;
+      if (!writer) throw new Error("端末の保存状態を確認できないため、自動読み込みを停止しました。");
+      if (writer.observeExternalChange(localStorage.getItem(LS_KEY))) {
+        setLocalSaveConflict(true);
+        throw new Error("他のタブで保存内容が変わったため、自動読み込みを停止しました。保存済みの内容を確認してください。");
+      }
+    } else {
+      try { localWriterRef.current = new LocalSnapshotWriter(localStorage); }
+      catch { localWriterRef.current = null; }
+      setLocalSaveConflict(false);
+    }
+    localDocumentEpoch.current++;
     setCurrentFile(file);
+    setLocalSaveStatus("saving");
+    setLocalSavedAt(null);
+    setSelectedCell(null);
+    setSelectedCells(new Set());
+    setMultiSelectModeState(false);
     setBaseEntries(base);
     setEffectiveEntries(effective);
     setAllOps(ops);
@@ -318,10 +371,11 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // ─── Load from TimetableFile object (new/programmatic) ──────
-  const loadTimetableFile = useCallback(async (file: TimetableFile) => {
+  const loadTimetableFile = useCallback(async (file: TimetableFile, sourceFilename?: string, options?: { acceptLocalRevision?: boolean }) => {
+    file = normalizeActiveSemester(validateTimetableDocument(file) as TimetableFile);
     const { effective, audit } = applyOverrides(file.base, file.ops ?? []);
-    const filename = `${file.meta.title}${TIMETABLE_FILE_EXT}`;
-    _setLoadedState(file, file.base, effective, file.ops ?? [], audit, filename, true);
+    const filename = sourceFilename || `${file.meta.title}${TIMETABLE_FILE_EXT}`;
+    _setLoadedState(file, file.base, effective, file.ops ?? [], audit, filename, true, options?.acceptLocalRevision ?? true);
   }, [_setLoadedState]);
 
   // ─── Load from .timetable file ───────────────────────────────
@@ -336,6 +390,7 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
   // ─── Load from ZIP (legacy) ──────────────────────────────────
   const loadFromZip = useCallback(async (file: File): Promise<{ warnings: string[]; loadedFiles: string[] }> => {
     const result: ZipImportResult = await importFromZip(file);
+    result.file = normalizeActiveSemester(result.file);
     const { effective, audit } = applyOverrides(result.file.base, result.file.ops ?? []);
     _setLoadedState(result.file, result.file.base, effective, result.file.ops ?? [], audit, file.name, true);
     return { warnings: result.warnings, loadedFiles: result.loadedFiles };
@@ -343,40 +398,47 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
 
   // ─── Save (overwrite) ────────────────────────────────────────
   const saveFile = useCallback(() => {
-    if (!currentFile) return;
+    if (!currentSnapshot) return;
     const updated: TimetableFile = {
-      ...currentFile,
+      ...currentSnapshot,
       ops: allOps,
-      meta: { ...currentFile.meta, updatedAt: new Date().toISOString() },
+      meta: { ...currentSnapshot.meta },
     };
-    downloadTimetableFile(updated, loadedFileName.endsWith(TIMETABLE_FILE_EXT) ? loadedFileName : undefined);
+    const savedName = downloadTimetableFile(updated, isTimetableFileName(loadedFileName) ? loadedFileName : undefined);
+    setLoadedFileName(savedName);
     setCurrentFile(updated);
     setIsDirty(false);
     const now = new Date();
     setLastFileSavedAt(now);
-    localStorage.setItem(LS_LAST_SAVED_KEY, now.toISOString());
-  }, [currentFile, allOps, loadedFileName]);
+    try { localStorage.setItem(LS_LAST_SAVED_KEY, now.toISOString()); } catch { /* download still succeeded */ }
+  }, [currentSnapshot, allOps, loadedFileName]);
 
   // ─── Save As ─────────────────────────────────────────────────
   const saveFileAs = useCallback((filename?: string) => {
-    if (!currentFile) return;
+    if (!currentSnapshot) return;
     const updated: TimetableFile = {
-      ...currentFile,
+      ...currentSnapshot,
       ops: allOps,
-      meta: { ...currentFile.meta, updatedAt: new Date().toISOString() },
+      meta: { ...currentSnapshot.meta },
     };
-    downloadTimetableFile(updated, filename);
+    const savedName = downloadTimetableFile(updated, filename);
+    setLoadedFileName(savedName);
     setCurrentFile(updated);
     setIsDirty(false);
     const now = new Date();
     setLastFileSavedAt(now);
-    localStorage.setItem(LS_LAST_SAVED_KEY, now.toISOString());
-  }, [currentFile, allOps]);
+    try { localStorage.setItem(LS_LAST_SAVED_KEY, now.toISOString()); } catch { /* download still succeeded */ }
+  }, [currentSnapshot, allOps]);
 
   // ─── Apply Ops ───────────────────────────────────────────────
   const applyOps = useCallback((ops: OverrideOp[], description: string): AuditEntry[] => {
-    const newAllOps = [...allOps, ...ops];
-    const { effective, audit } = applyOverrides(baseEntries, newAllOps);
+    const rejected = validateOperationTargets(baseEntries, ops, currentFile?.semester);
+    if (rejected.length > 0) return rejected;
+    const previous = applyOverrides(baseEntries, allOpsRef.current);
+    const batch = applyOverrides(previous.effective, ops);
+    const newAllOps = [...allOpsRef.current, ...ops];
+    const effective = batch.effective;
+    const audit = [...previous.audit, ...batch.audit];
 
     const histEntry: HistoryEntry = {
       ops,
@@ -387,52 +449,38 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
     setAllOps(newAllOps);
     setPendingOps(prev => [...prev, ...ops]);
     setEffectiveEntries(effective);
-    setAuditLog(prev => [...prev, ...audit]);
+    setAuditLog(audit);
     setUndoStack(prev => [...prev, histEntry]);
     setRedoStack([]);
     setIsDirty(true);
 
-    return audit;
-  }, [allOps, baseEntries]);
+    return batch.audit;
+  }, [baseEntries, currentFile?.semester]);
 
   // ─── Apply Ops to a specific semester（アクティブでない学期にも直接適用） ──
   // 年間予定表LLM取込などで「年度丸ごと」に反映したい場合、日付から所属する学期を
   // 判定し、その学期のops/baseに直接書き込む。アクティブ学期の場合はapplyOpsと
   // 同じ経路（allOps等のライブstateも同期）を通す。
   const applyOpsToSemester = useCallback((semesterIdx: number, ops: OverrideOp[], description: string): AuditEntry[] => {
-    if (!currentFile?.semesters || !currentFile.semesters[semesterIdx]) return [];
-    if (semesterIdx === activeSemesterIndex) {
-      // アクティブ学期はapplyOpsと同じロジックを使う（stateの二重管理を避ける）
-      const newAllOps = [...allOps, ...ops];
-      const { effective, audit } = applyOverrides(baseEntries, newAllOps);
-      const histEntry: HistoryEntry = { ops, description, timestamp: new Date().toISOString() };
-      setAllOps(newAllOps);
-      setPendingOps(prev => [...prev, ...ops]);
-      setEffectiveEntries(effective);
-      setAuditLog(prev => [...prev, ...audit]);
-      setUndoStack(prev => [...prev, histEntry]);
-      setRedoStack([]);
-      setIsDirty(true);
-      // semesters配列側も同期
-      setCurrentFile(prev => {
-        if (!prev?.semesters) return prev;
-        const semesters = prev.semesters.map((s, i) => i === semesterIdx ? { ...s, ops: newAllOps } : s);
-        return { ...prev, semesters, meta: { ...prev.meta, updatedAt: new Date().toISOString() } };
-      });
-      return audit;
+    // New files and legacy samples may have only the top-level semester.
+    if (!currentFile?.semesters?.length) {
+      return semesterIdx === 0 ? applyOps(ops, description) : ops.map((op, i) => ({ id: `missing-semester-${i}`, level: "error" as const, date: op.date, opType: op.op, message: "対象の学期がありません。" }));
     }
-    // 非アクティブな学期: その学期のbase/opsに直接適用し、ライブstateには触れない
+    if (!currentFile.semesters[semesterIdx]) return ops.map((op, i) => ({ id: `missing-semester-${i}`, level: "error" as const, date: op.date, opType: op.op, message: "対象の学期がありません。" }));
+    if (semesterIdx === activeSemesterIndex) return applyOps(ops, description);
     const sem = currentFile.semesters[semesterIdx];
-    const newOps = [...(sem.ops ?? []), ...ops];
-    const { audit } = applyOverrides(sem.base, newOps);
+    const rejected = validateOperationTargets(sem.base, ops, sem.semester);
+    if (rejected.length > 0) return rejected;
+    const previous = applyOverrides(sem.base, sem.ops ?? []);
+    const batch = applyOverrides(previous.effective, ops);
     setCurrentFile(prev => {
       if (!prev?.semesters) return prev;
-      const semesters = prev.semesters.map((s, i) => i === semesterIdx ? { ...s, ops: newOps } : s);
+      const semesters = prev.semesters.map((item, i) => i === semesterIdx ? { ...item, ops: [...(item.ops ?? []), ...ops] } : item);
       return { ...prev, semesters, meta: { ...prev.meta, updatedAt: new Date().toISOString() } };
     });
     setIsDirty(true);
-    return audit;
-  }, [currentFile, activeSemesterIndex, allOps, baseEntries]);
+    return batch.audit;
+  }, [currentFile, activeSemesterIndex, applyOps]);
 
   // 日付がどの学期に属するかを判定する（学期のstartDate〜endDateで判定）
   const findSemesterIndexForDate = useCallback((dateStr: string): number => {
@@ -507,40 +555,24 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
     downloadFile(csv, `timetable_${ts}.csv`, "text/csv;charset=utf-8;");
   }, [effectiveEntries, currentFile]);
 
+  // Times are metadata: editing them must preserve historical base schedule changes.
+  const updatePeriodTimes = useCallback((patch: Pick<SemesterMeta, "periodTimes" | "periodTimesByDay">) => {
+    setCurrentFile(prev => prev ? patchTimetablePeriodTimes(prev, activeSemesterIndex, patch) : prev);
+    setIsDirty(true);
+  }, [activeSemesterIndex]);
+
+  const updateSchoolMetadata = useCallback((newSemester: SemesterMeta, metaPatch: SchoolMetaPatch) => {
+    setCurrentFile(prev => prev ? patchSchoolMetadata(prev, activeSemesterIndex, newSemester, metaPatch) : prev);
+    setIsDirty(true);
+  }, [activeSemesterIndex]);
+
   // ─── Update Settings (base rebuild) ─────────────────────────
-  const updateSettings = useCallback((newSemester: SemesterMeta, applyFrom?: string, newMode?: TimetableMode, keepOverrides?: boolean) => {
+  const updateSettings = useCallback((newSemester: SemesterMeta, applyFrom?: string, newMode?: TimetableMode, keepOverrides?: boolean, metaPatch?: { school?: string; year?: string }) => {
     if (!currentFile) return;
 
-    let newBase: TimetableEntry[];
-    let newOps: OverrideOp[];
-
-    if (!applyFrom) {
-      // Apply to all: regenerate entire base
-      newBase = generateBaseEntries(newSemester.startDate, newSemester.endDate, {
-        hasSaturday: newSemester.hasSaturday,
-        hasSunday: newSemester.hasSunday,
-        baseSchedule: newSemester.baseSchedule,
-        subjectSchedule: newSemester.subjectSchedule,
-        baseSchedules: newSemester.baseSchedules,
-        weekCycleStart: newSemester.weekCycleStart,
-      });
-      // keepOverrides 未指定なら従来通り全保持。明示的に false のときだけ全削除
-      newOps = keepOverrides === false ? [] : allOps;
-    } else {
-      // Apply from date: rebuild entries from applyFrom onwards
-      const beforeEntries = baseEntries.filter(e => e.date < applyFrom);
-      const newEntries = generateBaseEntries(applyFrom, newSemester.endDate, {
-        hasSaturday: newSemester.hasSaturday,
-        hasSunday: newSemester.hasSunday,
-        baseSchedule: newSemester.baseSchedule,
-        subjectSchedule: newSemester.subjectSchedule,
-        baseSchedules: newSemester.baseSchedules,
-        weekCycleStart: newSemester.weekCycleStart,
-      });
-      newBase = [...beforeEntries, ...newEntries];
-      // keepOverrides が true のときは指定日以降の ops も保持。未指定/false は従来通り削除
-      newOps = keepOverrides === true ? allOps : allOps.filter(op => op.date < applyFrom);
-    }
+    const rebuilt = rebuildSemesterSchedule(baseEntries, allOps, newSemester, { applyFrom, keepOverrides });
+    const newBase = rebuilt.base;
+    const newOps = rebuilt.ops;
 
     // semesters配列も同期させる（複数学期対応）
     let updatedSemesters = currentFile.semesters;
@@ -556,7 +588,7 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
       base: newBase,
       ops: newOps,
       ...(updatedSemesters ? { semesters: updatedSemesters } : {}),
-      meta: { ...currentFile.meta, updatedAt: new Date().toISOString(), ...(newMode ? { mode: newMode } : {}) },
+      meta: { ...currentFile.meta, updatedAt: new Date().toISOString(), ...metaPatch, ...(newMode ? { mode: newMode } : {}) },
     };
 
     const { effective, audit } = applyOverrides(newBase, newOps);
@@ -577,17 +609,7 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
     const sem = currentFile.semester ?? currentFile.semesters?.[activeSemesterIndex]?.semester;
     if (!sem) return;
 
-    const CYCLE_LABELS = ["A週", "B週", "C週", "D週"];
-    const updatedSemester: SemesterMeta = {
-      ...sem,
-      baseSchedules: weekCount > 1
-        ? Array.from({ length: weekCount }, (_, i) => ({
-            label: CYCLE_LABELS[i],
-            schedule: {} as Record<string, Record<number, string | null>>,
-          }))
-        : undefined,
-      weekCycleStart: weekCount > 1 ? weekCycleStart : undefined,
-    };
+    const updatedSemester = resizeWeekCycle(sem, weekCount, weekCycleStart);
 
     // semesters 配列も同期
     let updatedSemesters = currentFile.semesters;
@@ -637,16 +659,15 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
   }, [currentFile]);
 
   const updateSubject = useCallback((name: string, updated: SubjectDef) => {
-    if (!currentFile) return;
-    const existing = currentFile.subjects ?? [];
-    const updatedFile: TimetableFile = {
-      ...currentFile,
-      subjects: existing.map(s => s.name === name ? updated : s),
-      meta: { ...currentFile.meta, updatedAt: new Date().toISOString() },
-    };
-    setCurrentFile(updatedFile);
+    if (!currentSnapshot) return;
+    const file = renameTimetableSubject(currentSnapshot, name, updated);
+    const result = applyOverrides(file.base, file.ops ?? []);
+    setCurrentFile(file); setBaseEntries(file.base); setAllOps(file.ops ?? []);
+    setEffectiveEntries(result.effective); setAuditLog(result.audit);
+    // Old history entries contain the previous name and must not reintroduce it.
+    if (updated.name.trim() !== name) { setPendingOps([]); setUndoStack([]); setRedoStack([]); }
     setIsDirty(true);
-  }, [currentFile]);
+  }, [currentSnapshot]);
 
   const removeSubject = useCallback((name: string) => {
     if (!currentFile) return;
@@ -677,42 +698,28 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
     ? currentFile!.semesters!.length
     : (currentFile?.semester ? 1 : 0);
 
-  const setActiveSemesterIndex = useCallback((idx: number) => {
-    if (!currentFile) return;
-    setActiveSemesterIndexState(idx);
-  }, [currentFile]);
-
   const switchToSemester = useCallback((idx: number) => {
-    if (!currentFile?.semesters || idx < 0 || idx >= currentFile.semesters.length) return;
-    // 切り替え前に、今アクティブな学期のライブ編集（allOps。currentFile.ops は
-    // 明示保存時にしか更新されないため、ここで確実に反映しておかないと
-    // 未保存の変更が失われる）を配列に書き戻してから切り替える。
-    const flushedSemesters = currentFile.semesters.map((s, i) =>
-      i === activeSemesterIndex ? { ...s, base: baseEntries, ops: allOps } : s
-    );
-    const semData = flushedSemesters[idx];
-    const { effective, audit } = applyOverrides(semData.base, semData.ops ?? []);
-    setBaseEntries(semData.base);
+    if (!currentSnapshot?.semesters || idx < 0 || idx >= currentSnapshot.semesters.length) return;
+    const file = activateTimetableSemester(currentSnapshot, idx);
+    const { effective, audit } = applyOverrides(file.base, file.ops ?? []);
+    setCurrentFile(file);
+    setBaseEntries(file.base);
     setEffectiveEntries(effective);
-    setAllOps(semData.ops ?? []);
+    setAllOps(file.ops ?? []);
     setPendingOps([]);
     setAuditLog(audit);
     setUndoStack([]);
     setRedoStack([]);
+    setSelectedCell(null);
+    setSelectedCells(new Set());
+    setMultiSelectModeState(false);
     setActiveSemesterIndexState(idx);
-    // currentFile.semester/base/ops をアクティブ学期のデータに同期させる
-    setCurrentFile(prev => prev ? {
-      ...prev,
-      semesters: flushedSemesters,
-      semester: semData.semester,
-      base: semData.base,
-      ops: semData.ops,
-    } : prev);
-    // Navigate to start of new semester
-    if (semData.semester.startDate) {
-      setCurrentWeekMonday(getMondayOfWeek(new Date(semData.semester.startDate + 'T00:00:00')));
+    if (file.semester?.startDate) {
+      setCurrentWeekMonday(getMondayOfWeek(new Date(file.semester.startDate + 'T00:00:00')));
     }
-  }, [currentFile, activeSemesterIndex, baseEntries, allOps]);
+  }, [currentSnapshot]);
+
+  const setActiveSemesterIndex = switchToSemester;
 
   const addSemester = useCallback((data: SemesterData) => {
     if (!currentFile) return;
@@ -727,9 +734,9 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
       : currentFile.semester;
     const existingSemesters: SemesterData[] = hasExistingSemesters
       ? currentFile.semesters!.map((s, i) =>
-          i === activeSemesterIndex && activeMeta ? { semester: activeMeta, base: baseEntries, ops: allOps } : s
+          i === activeSemesterIndex && activeMeta ? { ...s, semester: activeMeta, base: baseEntries, ops: allOps } : s
         )
-      : (activeMeta ? [{ semester: activeMeta, base: baseEntries, ops: allOps }] : []);
+      : (activeMeta ? [{ semester: activeMeta, base: baseEntries, ops: allOps, teachingPlans: currentFile.teachingPlans }] : []);
     const newSemesters = [...existingSemesters, data];
     const updatedFile: TimetableFile = {
       ...currentFile,
@@ -752,29 +759,34 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
     setUndoStack([]);
     setRedoStack([]);
     setActiveSemesterIndexState(newSemesters.length - 1);
+    setSelectedCell(null);
+    setSelectedCells(new Set());
+    setMultiSelectModeState(false);
+    setCurrentWeekMonday(getMondayOfWeek(new Date(data.semester.startDate + 'T00:00:00')));
   }, [currentFile, activeSemesterIndex, baseEntries, allOps]);
 
   const removeSemester = useCallback((idx: number) => {
-    if (!currentFile?.semesters || currentFile.semesters.length <= 1) return;
-    const newSemesters = currentFile.semesters.filter((_, i) => i !== idx);
-    // アクティブな学期より前の要素を削除した場合、配列内の位置が1つ前にずれる
-    const newIdx = idx < activeSemesterIndex
-      ? activeSemesterIndex - 1
-      : Math.min(activeSemesterIndex, newSemesters.length - 1);
-    const updatedFile: TimetableFile = {
-      ...currentFile,
-      semesters: newSemesters,
-      activeSemesterIndex: newIdx,
-      meta: { ...currentFile.meta, updatedAt: new Date().toISOString() },
-    };
+    if (!currentSnapshot?.semesters || currentSnapshot.semesters.length <= 1 || !currentSnapshot.semesters[idx]) return;
+    const updated = removeTimetableSemester(currentSnapshot, idx);
+    const updatedFile = { ...updated, meta: { ...updated.meta, updatedAt: new Date().toISOString() } };
+    const { effective, audit } = applyOverrides(updatedFile.base, updatedFile.ops ?? []);
     setCurrentFile(updatedFile);
-    setIsDirty(true);
-    if (idx === activeSemesterIndex) {
-      switchToSemester(newIdx);
-    } else {
-      setActiveSemesterIndexState(newIdx);
+    setBaseEntries(updatedFile.base);
+    setAllOps(updatedFile.ops ?? []);
+    setEffectiveEntries(effective);
+    setAuditLog(audit);
+    setPendingOps([]);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelectedCell(null);
+    setSelectedCells(new Set());
+    setMultiSelectModeState(false);
+    setActiveSemesterIndexState(updatedFile.activeSemesterIndex ?? 0);
+    if (updatedFile.semester?.startDate) {
+      setCurrentWeekMonday(getMondayOfWeek(new Date(updatedFile.semester.startDate + 'T00:00:00')));
     }
-  }, [currentFile, activeSemesterIndex, switchToSemester]);
+    setIsDirty(true);
+  }, [currentSnapshot]);
 
   // ─── Custom classes & class list ───────────────────────────────────
   const customClasses = currentFile?.semester?.customClasses ?? [];
@@ -798,62 +810,77 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
     return raw.map(h => typeof h === 'string' ? { date: h } : h);
   })();
 
-  // ─── Auto-save to localStorage ──────────────────────────────
-  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
+  // ─── Auto-save: flush on backgrounding and report actual persistence failures. ──
   useEffect(() => {
-    if (!isLoaded || !currentFile) return;
-    // Debounce: wait 2s after last change before saving
-    if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
-    autoSaveTimerRef.current = setTimeout(() => {
-      try {
-        const fileToSave: TimetableFile = {
-          ...currentFile,
-          ops: allOps,
-          meta: { ...currentFile.meta, updatedAt: new Date().toISOString() },
-        };
-        const serialized = serializeTimetableFile(fileToSave);
-        localStorage.setItem(LS_KEY, serialized);
-        localStorage.setItem(LS_META_KEY, JSON.stringify({
-          title: fileToSave.meta.title,
-          savedAt: new Date().toISOString(),
-          filename: loadedFileName,
-        }));
-      } catch (e) {
-        // localStorage full or unavailable - silently ignore
-        console.warn("Auto-save failed:", e);
-      }
-    }, 2000);
-    return () => {
-      if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+    if (!isLoaded || !currentSnapshot) return;
+    setLocalSaveStatus(previous => previous === "conflict" ? "conflict" : "saving");
+    const epoch = localDocumentEpoch.current;
+    let cancelled = false;
+    const data = serializeTimetableFile(currentSnapshot);
+    const metadata = () => ({ title: currentSnapshot.meta.title, savedAt: new Date().toISOString(), filename: loadedFileName });
+    const writer = () => {
+      if (!localWriterRef.current) localWriterRef.current = new LocalSnapshotWriter(localStorage);
+      return localWriterRef.current;
     };
-  }, [isLoaded, currentFile, allOps, loadedFileName]);
+    const stillCurrent = () => !cancelled && epoch === localDocumentEpoch.current;
+    const saveLocal = async () => {
+      try {
+        const meta = metadata();
+        const result = await saveLocalSnapshot(writer(), data, meta, stillCurrent);
+        if (!stillCurrent() || !result) return;
+        if (result === "saved") setLocalSavedAt(new Date(meta.savedAt));
+        if (result === "conflict") setLocalSaveConflict(true);
+        setLocalSaveStatus(result);
+      } catch {
+        if (stillCurrent()) {
+          if (localWriterRef.current?.hasConflict) setLocalSaveConflict(true);
+          setLocalSaveStatus("error");
+        }
+      }
+    };
+    const timer = setTimeout(saveLocal, 500);
+    const flush = () => {
+      clearTimeout(timer);
+      // A closing page may not finish an asynchronous Web Lock request. Journal
+      // its own copy synchronously without overwriting the shared saved copy.
+      try { writer().preserve(data, metadata()); }
+      catch { setLocalSaveStatus("error"); }
+      void saveLocal();
+    };
+    const onVisibility = () => { if (document.visibilityState === "hidden") flush(); };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== LS_KEY && event.key !== null) return;
+      try {
+        if (writer().observeExternalChange(localStorage.getItem(LS_KEY))) {
+          setLocalSaveConflict(true);
+          writer().preserve(data, metadata());
+          setLocalSaveStatus("conflict");
+        }
+      } catch { setLocalSaveStatus("error"); }
+    };
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("storage", onStorage);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("storage", onStorage);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isLoaded, currentSnapshot, loadedFileName]);
 
   // ─── Update week pattern override ──────────────────────────
   const updateWeekPatternOverride = useCallback((mondayStr: string, idx: number | null) => {
-    if (!currentFile) return;
-    const sem = currentFile.semester ?? currentFile.semesters?.[activeSemesterIndex]?.semester;
-    if (!sem) return;
-    const overrides = { ...(sem.weekPatternOverrides ?? {}) };
-    if (idx === null) {
-      delete overrides[mondayStr];
-    } else {
-      overrides[mondayStr] = idx;
-    }
-    const updatedSemester: SemesterMeta = { ...sem, weekPatternOverrides: overrides };
-    // semesters配列も同期させる（トップレベルとの二重管理によるデータ食い違いを防ぐ）
-    const updatedSemesters = currentFile.semesters && currentFile.semesters.length > 0
-      ? currentFile.semesters.map((s, i) => i === activeSemesterIndex ? { ...s, semester: updatedSemester } : s)
-      : currentFile.semesters;
-    const updatedFile: TimetableFile = {
-      ...currentFile,
-      semester: updatedSemester,
-      ...(updatedSemesters ? { semesters: updatedSemesters } : {}),
-      meta: { ...currentFile.meta, updatedAt: new Date().toISOString() },
-    };
-    setCurrentFile(updatedFile);
-    setIsDirty(true);
-  }, [currentFile, activeSemesterIndex]);
+    if (!currentSnapshot?.semester) return;
+    const next = changeWeekPattern(baseEntries, currentSnapshot.semester, mondayStr, idx);
+    const file = { ...currentSnapshot, ...next,
+      semesters: currentSnapshot.semesters?.map((item, i) => i === activeSemesterIndex ? { ...item, ...next, ops: allOpsRef.current } : item),
+      meta: { ...currentSnapshot.meta, updatedAt: new Date().toISOString() } };
+    const result = applyOverrides(next.base, allOpsRef.current);
+    setCurrentFile(file); setBaseEntries(next.base);
+    setEffectiveEntries(result.effective); setAuditLog(result.audit); setIsDirty(true);
+  }, [currentSnapshot, baseEntries, activeSemesterIndex]);
 
   // ─── Update holidays ──────────────────────────────────────
   const updateHolidays = useCallback((newHolidays: import("@/lib/timetableFile").HolidayEntry[]) => {
@@ -916,10 +943,10 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
       const current = getSemesterTeachingPlans(file, idx);
       const next = updater(current);
       const semesters = file.semesters.map((s, i) => i === idx ? { ...s, teachingPlans: next } : s);
-      return { ...file, semesters };
+      return { ...file, semesters, meta: { ...file.meta, updatedAt: new Date().toISOString() } };
     }
     const next = updater(file.teachingPlans ?? []);
-    return { ...file, teachingPlans: next };
+    return { ...file, teachingPlans: next, meta: { ...file.meta, updatedAt: new Date().toISOString() } };
   }, [getSemesterTeachingPlans]);
 
   const upsertTeachingPlan = useCallback((plan: GradeSubjectPlan) => {
@@ -994,7 +1021,7 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
   return (
     <TimetableContext.Provider value={{
       baseEntries, effectiveEntries, pendingOps, allOps, auditLog, overrideMeta,
-      isLoaded, isDirty, lastFileSavedAt, currentFile, loadedFileName,
+      isLoaded, isDirty, lastFileSavedAt, currentFile, currentSnapshot, localSaveStatus, localSavedAt, localSaveConflict, loadedFileName,
       semester: currentFile?.semester ?? currentFile?.semesters?.[activeSemesterIndex]?.semester ?? null,
       mode, setMode,
       subjects, addSubject, updateSubject, removeSubject, reorderSubjects,
@@ -1015,6 +1042,7 @@ export function TimetableProvider({ children }: { children: React.ReactNode }) {
       findSemesterIndexForDate,
       exportEffective, exportOverride, exportCSV,
       updateSettings,
+      updateSchoolMetadata, updatePeriodTimes,
       setWeekCycleOnly,
       updateWeekPatternOverride,
       customClasses,

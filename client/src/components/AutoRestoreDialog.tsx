@@ -6,7 +6,6 @@ import { useTimetable } from "@/contexts/TimetableContext";
 import { useSync } from "@/contexts/SyncContext";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { deserializeTimetableFile } from "@/lib/timetableFile";
-import { applyOverrides } from "@/lib/timetable";
 import {
   Dialog,
   DialogContent,
@@ -17,6 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { RotateCcw, X } from "lucide-react";
+import { toast } from "sonner";
 
 const LS_KEY = "timetable_autosave";
 const LS_META_KEY = "timetable_autosave_meta";
@@ -27,48 +27,93 @@ interface SavedMeta {
   filename: string;
 }
 
+function readSavedMeta(): SavedMeta | null {
+  const raw = localStorage.getItem(LS_KEY);
+  if (!raw) return null;
+
+  // The data and its display metadata are two separate localStorage writes.
+  // A missing or malformed metadata entry must not hide a recoverable snapshot.
+  let stored: Partial<SavedMeta> = {};
+  let fileMeta: { title?: string; updatedAt?: string } = {};
+  try { stored = JSON.parse(localStorage.getItem(LS_META_KEY) ?? "null") ?? {}; } catch { /* use file metadata */ }
+  try { fileMeta = JSON.parse(raw)?.meta ?? {}; } catch { /* restore will report the parse error */ }
+  return {
+    title: stored.title || fileMeta.title || "(unknown)",
+    savedAt: stored.savedAt || fileMeta.updatedAt || "",
+    filename: stored.filename || "",
+  };
+}
+
 export function AutoRestoreDialog() {
   const { isLoaded, loadTimetableFile } = useTimetable();
   const { language, t } = useLanguage();
-  const { config: syncConfig } = useSync();
+  const sync = useSync();
+  const { config: syncConfig, state: syncState, conflict } = sync;
   const [open, setOpen] = useState(false);
   const [meta, setMeta] = useState<SavedMeta | null>(null);
 
   useEffect(() => {
+    if (!conflict) return;
+    setOpen(true);
+  }, [!!conflict, conflict?.remote?.version]);
+
+  useEffect(() => {
+    if (conflict) setMeta({ title: conflict.local.meta.title, savedAt: conflict.local.meta.updatedAt, filename: "" });
+  }, [conflict]);
+
+  useEffect(() => {
     // Only show if no data is currently loaded
     if (isLoaded) return;
-    // スマホ連動が有効なときは出さない。
-    // 同期はサーバの最新を自動で取り込むので、ここでローカルの復元を挟むと
-    // 「どちらが正か」が競合し、復元を選ぶと同期側が『未送信あり』と誤認する。
-    if (syncConfig.enabled) return;
+    // SyncContext compares local and remote content before applying a pull.
+    if (syncConfig.enabled && (syncState === "idle" || syncState === "checking" || syncState === "pulling")) return;
 
     try {
-      const raw = localStorage.getItem(LS_KEY);
-      const rawMeta = localStorage.getItem(LS_META_KEY);
-      if (!raw || !rawMeta) return;
-
-      const parsedMeta: SavedMeta = JSON.parse(rawMeta);
-      setMeta(parsedMeta);
-      setOpen(true);
+      const saved = readSavedMeta();
+      if (saved) { setMeta(saved); setOpen(true); }
     } catch {
       // Invalid data - ignore
     }
-  }, [isLoaded, syncConfig.enabled]);
+  }, [isLoaded, syncConfig.enabled, syncState]);
+
+  useEffect(() => {
+    const showManualRestore = () => {
+      try {
+        const saved = readSavedMeta();
+        if (!saved) { toast.error(t("autoRestore.noSnapshot")); return; }
+        setMeta(saved);
+        setOpen(true);
+      } catch (e) {
+        toast.error(`${t("autoRestore.failed")}: ${String(e)}`);
+      }
+    };
+    window.addEventListener("app:restoreLocal", showManualRestore);
+    return () => window.removeEventListener("app:restoreLocal", showManualRestore);
+  }, [t]);
 
   const handleRestore = async () => {
     try {
+      if (conflict) {
+        if (await sync.resolveConflict("local")) setOpen(false);
+        return;
+      }
       const raw = localStorage.getItem(LS_KEY);
-      if (!raw) return;
+      if (!raw) throw new Error(t("autoRestore.noSnapshot"));
       const result = deserializeTimetableFile(raw);
-      await loadTimetableFile(result.file);
+      if (syncConfig.enabled) await sync.restoreLocal(result.file, meta?.filename);
+      else await loadTimetableFile(result.file, meta?.filename);
       setOpen(false);
     } catch (e) {
       console.error("Restore failed:", e);
-      setOpen(false);
+      toast.error(`${t("autoRestore.failed")}: ${String(e)}`);
     }
   };
 
-  const handleDiscard = () => {
+  const handleDiscard = async () => {
+    if (conflict) {
+      if (await sync.resolveConflict("remote")) setOpen(false);
+      return;
+    }
+    if (syncConfig.enabled) { setOpen(false); return; }
     localStorage.removeItem(LS_KEY);
     localStorage.removeItem(LS_META_KEY);
     setOpen(false);
@@ -79,6 +124,7 @@ export function AutoRestoreDialog() {
   const savedAt = (() => {
     try {
       const d = new Date(meta.savedAt);
+      if (Number.isNaN(d.getTime())) return meta.savedAt || "—";
       return d.toLocaleString(language === "ja" ? "ja-JP" : "en-US", {
         year: "numeric",
         month: "2-digit",
@@ -87,7 +133,7 @@ export function AutoRestoreDialog() {
         minute: "2-digit",
       });
     } catch {
-      return meta.savedAt;
+      return meta.savedAt || "—";
     }
   })();
 
@@ -97,10 +143,12 @@ export function AutoRestoreDialog() {
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <RotateCcw size={18} className="text-primary" />
-            {t("autoRestore.title")}
+            {conflict ? "この端末とサーバの内容が異なります" : t("autoRestore.title")}
           </DialogTitle>
           <DialogDescription className="pt-2 space-y-1 text-sm">
-            {t("autoRestore.description")}
+            {conflict ? "双方のコピーを端末に保管してから、選んだ内容を反映します。自動では上書きしません。" : isLoaded
+              ? syncConfig.enabled ? t("autoRestore.replaceAndSyncWarning") : t("autoRestore.replaceWarning")
+              : syncConfig.enabled ? t("autoRestore.syncChoiceWarning") : t("autoRestore.description")}
           </DialogDescription>
           <div className="mt-3 bg-muted rounded-lg px-4 py-3 text-sm space-y-1">
             <div className="flex justify-between">
@@ -112,24 +160,29 @@ export function AutoRestoreDialog() {
               <span className="font-medium text-foreground">{savedAt}</span>
             </div>
           </div>
+          {conflict && <div className="rounded-lg border p-3 text-sm">
+            <div>サーバ: {conflict.remote?.payload.meta.title ?? "データなし"}</div>
+            {conflict.remote && <div className="text-xs text-muted-foreground">{conflict.remote.device ?? "他端末"} ／ {conflict.remote.updatedAt}</div>}
+            <p className="text-xs mt-2">{sync.message}</p>
+            {!sync.localPersisted && <p className="text-xs text-destructive">コピーを端末に保管できていません。先に書き出してください。</p>}
+            <Button variant="link" size="sm" onClick={sync.downloadRecoveryCopies}>双方のコピーを書き出す</Button>
+          </div>}
         </DialogHeader>
         <DialogFooter className="flex-col sm:flex-row gap-2 mt-2">
-          <Button
-            variant="outline"
-            size="sm"
-            className="gap-1.5"
-            onClick={handleDiscard}
-          >
+          <Button variant="outline" size="sm" className="gap-1.5"
+            disabled={!!conflict && (!conflict.remote || ["checking", "pushing", "pulling"].includes(syncState))}
+            onClick={conflict ? handleDiscard : isLoaded ? () => setOpen(false) : handleDiscard}>
             <X size={14} />
-            {t("autoRestore.discard")}
+            {conflict ? "サーバの内容を使う" : isLoaded || syncConfig.enabled ? t("autoRestore.cancel") : t("autoRestore.discard")}
           </Button>
           <Button
             size="sm"
             className="gap-1.5"
             onClick={handleRestore}
+            disabled={["checking", "pushing", "pulling"].includes(syncState)}
           >
             <RotateCcw size={14} />
-            {t("autoRestore.restore")}
+            {conflict ? "この端末の内容を使う" : t("autoRestore.restore")}
           </Button>
         </DialogFooter>
       </DialogContent>

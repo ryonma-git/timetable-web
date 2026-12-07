@@ -10,7 +10,6 @@ import { GoogleDriveProvider } from "./contexts/GoogleDriveContext";
 import { SyncProvider } from "./contexts/SyncContext";
 import { LanguageProvider } from "./contexts/LanguageContext";
 import Home from "./pages/Home";
-import { InstallBanner } from "./components/InstallBanner";
 import React from "react";
 import { SidebarStyleContext, useSidebarStyleState } from "./hooks/useSidebarStyle";
 
@@ -52,7 +51,6 @@ function App() {
                     <TooltipProvider>
                       <Toaster richColors position="top-right" />
                       <Router />
-                      <InstallBanner />
                     </TooltipProvider>
                   </SidebarStyleProvider>
                 </SyncProvider>

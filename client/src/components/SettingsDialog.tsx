@@ -34,6 +34,10 @@ import {
   SchoolType,
 } from "@/lib/timetable";
 import { cn } from "@/lib/utils";
+import { rebuildSemesterSchedule } from "@/lib/timetableSettings";
+import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from "@/components/ui/alert-dialog";
+import { isSchoolMetadataOnlyChange } from "@/lib/schoolSettings";
+import { baseCellSelection, editBaseCell, EMPTY_BASE_CELL, SUBJECT_ONLY_BASE_CELL } from "@/lib/editorUi";
 import { toast } from "sonner";
 import { useLanguage } from "@/contexts/LanguageContext";
 import type { TranslationKey } from "@/contexts/LanguageContext";
@@ -119,8 +123,8 @@ function TabNav({ current, onSelect }: { current: number; onSelect: (n: number) 
 }
 
 export function SettingsDialog({ open, onClose, initialStep }: Props) {
-  const { t } = useLanguage();
-  const { currentFile, semester: semesterFromCtx, updateSettings, setWeekCycleOnly, isLoaded, mode, setMode, classList, subjects, activeSemesterIndex } = useTimetable();
+  const { t, language } = useLanguage();
+  const { currentFile, semester: semesterFromCtx, updateSettings, updateSchoolMetadata, setWeekCycleOnly, isLoaded, mode, setMode, classList, subjects: registeredSubjects, activeSemesterIndex, baseEntries, allOps } = useTimetable();
   // semesters配列形式の場合はアクティブ学期のデータを使用（単一学期の場合はレガシーフィールドを使用）
   const semester = currentFile?.semesters && currentFile.semesters.length > 0
     ? currentFile.semesters[activeSemesterIndex]?.semester ?? semesterFromCtx
@@ -137,6 +141,11 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
   const WEEK_LABELS_S = [t("wiz.weekA"), t("wiz.weekB"), t("wiz.weekC"), t("wiz.weekD")];
 
   const [step, setStep] = useState(1);
+  const [pendingSettings, setPendingSettings] = useState<{
+    semester: SemesterMeta; from?: string; mode: TimetableMode; keepOverrides: boolean;
+    changedSlots: number; removedOverrides: number; retainedOverrides: number;
+    metadataOnly: boolean; sourceFile: typeof currentFile;
+  } | null>(null);
 
   // ── Step 1: Basic info ──────────────────────────────────────
   const [school, setSchool] = useState("");
@@ -182,6 +191,15 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
   const [subjectScheduleArr, setSubjectScheduleArr] = useState<Record<string, Record<number, string | null>>[]>(() => [makeEmptyScheduleS()]);
   const [activeSubjectTab, setActiveSubjectTab] = useState(0);
   const currentSubjectSchedule = subjectScheduleArr[activeSubjectTab] ?? makeEmptyScheduleS();
+  // Imported files may contain subjects without a registered catalog. Keep them editable.
+  const subjects = [...registeredSubjects];
+  const subjectNames = new Set(subjects.map(subject => subject.name));
+  subjectScheduleArr.forEach(schedule => Object.values(schedule).forEach(day => Object.values(day).forEach(name => {
+    if (name && !subjectNames.has(name)) {
+      subjectNames.add(name);
+      subjects.push({ name });
+    }
+  })));
   const setCurrentSubjectSchedule = (updater: Record<string, Record<number, string | null>> | ((prev: Record<string, Record<number, string | null>>) => Record<string, Record<number, string | null>>)) => {
     setSubjectScheduleArr(prev => {
       const next = [...prev];
@@ -206,10 +224,10 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
   // ── Step 4: Apply mode ──────────────────────────────────────────────
   const [applyMode, setApplyMode] = useState<"all" | "from">("all");
   const [applyFromDate, setApplyFromDate] = useState("");
-  // 個別変更(override)を保持するか。範囲切替時に各既定へ揃える（全体=保持/指定日以降=削除）
+  // Preserve individual changes unless the user explicitly chooses to remove them.
   const [keepOps, setKeepOps] = useState(true);
-  const selectApplyAll = () => { setApplyMode("all"); setKeepOps(true); };
-  const selectApplyFrom = () => { setApplyMode("from"); setKeepOps(false); };
+  const selectApplyAll = () => setApplyMode("all");
+  const selectApplyFrom = () => setApplyMode("from");
 
   // Derived: current school type info
   const schoolTypeInfo = SCHOOL_TYPES.find(s => s.value === schoolType) ?? SCHOOL_TYPES[0];
@@ -267,13 +285,13 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
         setActiveSubjectTab(0);
         setBaseSchedulesArr(semester.baseSchedules.map(ws => {
           const s: Record<string, Record<number, string | null>> = {};
-          WEEKDAYS.forEach(d => { s[d.key] = {}; PERIODS.forEach(p => { s[d.key][p] = ws.schedule[d.key]?.[p] ?? null; }); });
+          WEEKDAYS.forEach(d => { s[d.key] = {}; PERIODS.forEach(p => { s[d.key][p] = (ws.schedule[d.key] ?? ws.schedule[d.key.toLowerCase()])?.[p] ?? null; }); });
           return s;
         }));
         // 教科スケジュールを読み込む
         setSubjectScheduleArr(semester.baseSchedules.map(ws => {
           const s: Record<string, Record<number, string | null>> = {};
-          WEEKDAYS.forEach(d => { s[d.key] = {}; PERIODS.forEach(p => { s[d.key][p] = ws.subjectSchedule?.[d.key]?.[p] ?? null; }); });
+          WEEKDAYS.forEach(d => { s[d.key] = {}; PERIODS.forEach(p => { s[d.key][p] = (ws.subjectSchedule?.[d.key] ?? ws.subjectSchedule?.[d.key.toLowerCase()])?.[p] ?? null; }); });
           return s;
         }));
         // weekCycleStartを読み込む
@@ -286,17 +304,18 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
         const s: Record<string, Record<number, string | null>> = {};
         WEEKDAYS.forEach(d => {
           s[d.key] = {};
-          PERIODS.forEach(p => { s[d.key][p] = semester.baseSchedule?.[d.key]?.[p] ?? null; });
+          PERIODS.forEach(p => { s[d.key][p] = (semester.baseSchedule?.[d.key] ?? semester.baseSchedule?.[d.key.toLowerCase()])?.[p] ?? null; });
         });
         setBaseSchedulesArr([s]);
         // 教科スケジュールも初期化（単週はトップレベルのsubjectScheduleを使用）
         const ss: Record<string, Record<number, string | null>> = {};
         WEEKDAYS.forEach(d => {
           ss[d.key] = {};
-          PERIODS.forEach(p => { ss[d.key][p] = semester.subjectSchedule?.[d.key]?.[p] ?? null; });
+          PERIODS.forEach(p => { ss[d.key][p] = (semester.subjectSchedule?.[d.key] ?? semester.subjectSchedule?.[d.key.toLowerCase()])?.[p] ?? null; });
         });
         setSubjectScheduleArr([ss]);
       }
+      setPendingSettings(null);
       setStep(initialStep ?? 1);
       setApplyMode("all");
       setKeepOps(true);
@@ -360,13 +379,18 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
     setEndDate(defaults.end);
   }, [semesterNumber, semesterSystem]);
 
-  const handleClassChange = (weekday: string, period: number, cls: string | null) => {
-    setBaseSchedule(prev => ({ ...prev, [weekday]: { ...prev[weekday], [period]: cls } }));
+  const handleClassChange = (weekday: string, period: number, selection: string) => {
+    const previousSubject = subjectScheduleArr[activeWeekTab]?.[weekday]?.[period] ?? null;
+    const nextCell = editBaseCell(selection, previousSubject);
+    setBaseSchedule(prev => ({ ...prev, [weekday]: { ...prev[weekday], [period]: nextCell.className } }));
+    setSubjectScheduleArr(prev => prev.map((schedule, index) => index === activeWeekTab
+      ? { ...schedule, [weekday]: { ...schedule[weekday], [period]: nextCell.subject } }
+      : schedule));
   };
 
-  const filledCells = Object.values(baseSchedule).reduce(
-    (sum, day) => sum + Object.values(day).filter(c => c !== null).length, 0
-  );
+  const filledCells = WEEKDAYS.reduce((sum, day) => sum + PERIODS.filter(period =>
+    baseSchedule[day.key]?.[period] || subjectScheduleArr[activeWeekTab]?.[day.key]?.[period]
+  ).length, 0);
 
   // 学期開始日の月曜を基準に、現在の基準日設定で学期がどのパターン(A週/B週...)から
   // 始まることになるかを計算する（「この学期の最初の週」ボタンの選択状態表示に使用）
@@ -388,16 +412,11 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
     return ((weeksDiff % weekCount) + weekCount) % weekCount;
   })();
 
-  const semesterLabel = (() => {
-    if (semesterSystem === "semester") {
-      return semesterNumber === 1 ? t("set.semHalf1") : t("set.semHalf2");
-    }
-    return t(`set.semShort${semesterNumber}` as TranslationKey);
-  })();
-
-  const title = `${wf(t, "set.yearOption", { y: academicYear })} ${semesterLabel}${school ? ` (${school})` : ""}`;
-
   const handleApply = () => {
+    if (applyMode === "from" && !applyFromDate) {
+      toast.error(language === "ja" ? "適用開始日を指定してください。" : "Choose the first date to apply these changes.");
+      return;
+    }
     // 複週対応: weekCount > 1の場合はbaseSchedulesを構範
     let effectiveBaseSchedule: Record<string, Record<number, string | null>> | undefined;
     let effectiveSubjectSchedule: Record<string, Record<number, string | null>> | undefined;
@@ -470,13 +489,22 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
       return;
     }
 
-    // modeをupdateSettingsに渡してmeta.modeも同時に更新（競合防止）。keepOpsで個別変更の保持を制御
-    updateSettings(newSemester, from, selectedMode, keepOps);
-    toast.success(t("set.toastApplied"));
-    onClose();
+    try {
+      const metadataOnly = !!currentFile && isSchoolMetadataOnlyChange(currentFile, newSemester, selectedMode,
+        { school: school.trim(), year: `${academicYear}年度` }, keepOps);
+      const preview = metadataOnly
+        ? { changedSlots: 0, removedOverrides: 0, retainedOverrides: allOps.length }
+        : rebuildSemesterSchedule(baseEntries, allOps, newSemester, { applyFrom: from, keepOverrides: keepOps });
+      setPendingSettings({ semester: newSemester, from, mode: selectedMode, keepOverrides: keepOps,
+        changedSlots: preview.changedSlots, removedOverrides: preview.removedOverrides,
+        retainedOverrides: preview.retainedOverrides, metadataOnly, sourceFile: currentFile });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
   };
 
   const handleClose = () => {
+    setPendingSettings(null);
     setStep(1);
     onClose();
   };
@@ -486,6 +514,7 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
   const yearOptions = getYearOptions();
 
   return (
+    <>
     <Dialog open={open} onOpenChange={v => !v && handleClose()}>
       <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
         <DialogHeader>
@@ -737,8 +766,9 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
               </div>
 
               <div className="bg-primary/5 border border-primary/20 rounded-lg p-3">
-                <p className="text-xs text-muted-foreground mb-1">{t("set.titlePreview")}</p>
-                <p className="text-sm font-semibold text-foreground">{title}</p>
+                <p className="text-xs text-muted-foreground mb-1">{language === "ja" ? "時間割のタイトル" : "Timetable title"}</p>
+                <p className="text-sm font-semibold text-foreground">{currentFile?.meta.title}</p>
+                <p className="text-xs text-muted-foreground mt-1">{language === "ja" ? "学校名・年度を変更しても、タイトルはそのまま保持します。" : "Changing the school or year preserves this title."}</p>
                 <p className="text-xs text-muted-foreground mt-1">
                   {wf(t, "set.classTotal", { n: allClasses.length })}
                 </p>
@@ -990,39 +1020,34 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
                       <td className="text-center text-xs text-muted-foreground font-bold py-1 border-b border-border/50 w-12">{wf(t, "wiz.periodNth", { p: period })}</td>
                       {WEEKDAYS.map(d => {
                         const cls = baseSchedule[d.key]?.[period] ?? null;
+                        const subj = subjectScheduleArr[activeWeekTab]?.[d.key]?.[period] ?? null;
                         return (
                           <td key={d.key} className="p-0.5 border-b border-r border-border/30">
-                            {selectedMode === 'homeroom' ? (
-                              // Homeroom mode: show fixed class label, no selector needed
-                              <div className={cn(
-                                "h-8 text-xs px-2 flex items-center rounded",
-                                homeroomClass ? "bg-amber-50 text-amber-700 font-medium" : "bg-muted/30 text-muted-foreground/50"
-                              )}>
-                                {homeroomClass || "—"}
-                              </div>
-                            ) : (
                               <Select
-                                value={cls ?? "__empty__"}
-                                onValueChange={v => handleClassChange(d.key, period, v === "__empty__" ? null : v)}
+                                value={baseCellSelection(cls, subj)}
+                                onValueChange={v => handleClassChange(d.key, period, v)}
                               >
                                 <SelectTrigger className={cn(
                                   "h-8 text-xs border-0 bg-transparent focus:ring-0 focus:ring-offset-0",
                                   cls ? "font-medium" : "text-muted-foreground/50"
                                 )}>
                                   <SelectValue>
-                                    <span className={cls ? "font-medium" : "text-muted-foreground/40"}>{cls ?? "—"}</span>
+                                    <span className={cls ? "font-medium" : "text-muted-foreground"}>{cls ?? (subj ? (language === "ja" ? "教科のみ" : "Subject only") : "—")}</span>
                                   </SelectValue>
                                 </SelectTrigger>
                                 <SelectContent className="max-h-48">
-                                  <SelectItem value="__empty__">
-                                    <span className="text-muted-foreground">{t("wiz.emptyDash")}</span>
+                                  <SelectItem value={EMPTY_BASE_CELL}>
+                                    {language === "ja" ? "空きコマ（教科も解除）" : "Empty period (clear subject too)"}
+                                  </SelectItem>
+                                  <SelectItem value={SUBJECT_ONLY_BASE_CELL}>
+                                    {language === "ja" ? "クラスなし（教科のみ）" : "No class (keep subject)"}
                                   </SelectItem>
                                   {allClasses.map(c => (
                                     <SelectItem key={c} value={c} className="text-xs">{c}</SelectItem>
                                   ))}
                                 </SelectContent>
                               </Select>
-                            )}
+                            {subj && <div className="text-[10px] text-center text-muted-foreground pb-1">{subj}</div>}
                           </td>
                         );
                       })}
@@ -1034,7 +1059,7 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
 
             {selectedMode === 'homeroom' && (
               <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-700">
-                {wf(t, "set.homeroomModeNote", { c: homeroomClass || t("sidebar.notSet") })}
+                {language === "ja" ? "担任クラス・教科のみ・空きコマを選べます。教科は「教科配置」で変更できます。" : "Choose a class, subject-only period or empty period. Edit subjects in the Subjects tab."}
               </div>
             )}
 
@@ -1170,13 +1195,6 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
                             const currentBase = baseSchedulesArr[activeSubjectTab] ?? makeEmptyScheduleS();
                             const cls = currentBase[d.key]?.[period] ?? null;
                             const subj = currentSubjectSchedule[d.key]?.[period] ?? null;
-                            if (!cls) {
-                              return (
-                                <td key={d.key} className="p-0.5 border-b border-r border-border/30">
-                                  <div className="h-8 text-xs px-1 flex items-center justify-center rounded bg-muted/20 text-muted-foreground/30">—</div>
-                                </td>
-                              );
-                            }
                             return (
                               <td key={d.key} className="p-0.5 border-b border-r border-border/30">
                                 <Select
@@ -1192,7 +1210,7 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
                                   )}>
                                     <SelectValue>
                                       <span className={subj ? "font-semibold text-blue-700" : "text-muted-foreground/40"}>
-                                        {subj ?? cls}
+                                        {subj ?? cls ?? "—"}
                                       </span>
                                     </SelectValue>
                                   </SelectTrigger>
@@ -1225,6 +1243,7 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
           <div className="space-y-4">
             <div className="bg-muted/30 rounded-lg p-3 text-sm text-muted-foreground">
               {t("set.step4FullDesc")}
+              <p className="mt-1 text-xs">{language === "ja" ? "クラスがないコマにも教科を設定できます。基本時間割で「空きコマ」を選ぶと、クラスと教科の両方を解除します。" : "Subjects can be assigned without a class. Choosing an empty period in the base timetable clears both."}</p>
             </div>
 
             {subjects.length < 1 && (
@@ -1355,13 +1374,6 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
                             const currentBase = baseSchedulesArr[activeSubjectTab] ?? makeEmptyScheduleS();
                             const cls = currentBase[d.key]?.[period] ?? null;
                             const subj = currentSubjectSchedule[d.key]?.[period] ?? null;
-                            if (!cls) {
-                              return (
-                                <td key={d.key} className="p-0.5 border-b border-r border-border/30">
-                                  <div className="h-8 text-xs px-1 flex items-center justify-center rounded bg-muted/20 text-muted-foreground/30">—</div>
-                                </td>
-                              );
-                            }
                             return (
                               <td key={d.key} className="p-0.5 border-b border-r border-border/30">
                                 <Select
@@ -1377,7 +1389,7 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
                                   )}>
                                     <SelectValue>
                                       <span className={subj ? "font-semibold text-blue-700" : "text-muted-foreground/40"}>
-                                        {subj ?? cls}
+                                        {subj ?? cls ?? "—"}
                                       </span>
                                     </SelectValue>
                                   </SelectTrigger>
@@ -1451,7 +1463,9 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
 
           {/* 説明（範囲のみ。個別変更の扱いは下のチェックで決まる） */}
           <p className="text-[11px] text-muted-foreground leading-snug">
-            {applyMode === "all" ? t("set.applyAllRangeDesc") : t("set.applyFromRangeDesc")}
+            {language === "ja"
+              ? (applyMode === "all" ? "学期全体の基本時間割を入れ替えます。" : "指定日以降の基本時間割を入れ替えます。指定日より前の時間割は変わりません。")
+              : (applyMode === "all" ? "Replace the basic timetable for the whole semester." : "Replace the basic timetable from the selected date. Earlier dates remain unchanged.")}
           </p>
 
           {/* 個別変更(override)を残すか */}
@@ -1490,11 +1504,57 @@ export function SettingsDialog({ open, onClose, initialStep }: Props) {
             </Button>
             <Button size="sm" onClick={handleApply} className="gap-1.5 bg-primary">
               <Check size={13} />
-              {t("set.applyBtn")}
+              {language === "ja" ? "変更内容を確認" : "Review changes"}
             </Button>
           </div>
         </div>
       </DialogContent>
     </Dialog>
+    <AlertDialog open={pendingSettings !== null} onOpenChange={value => !value && setPendingSettings(null)}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{pendingSettings?.metadataOnly
+            ? (language === "ja" ? "学校情報の変更を確認" : "Review school information changes")
+            : (language === "ja" ? "基本時間割の変更を確認" : "Review base timetable changes")}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {language === "ja" ? "表示中の学期に次の変更を適用します。" : "These changes apply to the current term."}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {pendingSettings && (
+          <div className="space-y-2 text-sm">
+            {pendingSettings.metadataOnly && <p className="font-medium">{language === "ja" ? "学校情報のみ更新します。過去・今後の時間割と個別変更は変わりません。" : "Only school information will change. Past and future lessons and overrides remain unchanged."}</p>}
+            <p>{language === "ja" ? "対象期間" : "Date range"}: {pendingSettings.from ?? pendingSettings.semester.startDate} 〜 {pendingSettings.semester.endDate}</p>
+            <p>{language === "ja" ? "表示内容が変わるコマ" : "Changed periods"}: <strong>{pendingSettings.changedSlots}</strong></p>
+            <p>{language === "ja" ? "保持する個別変更・行事" : "Retained changes and events"}: {pendingSettings.retainedOverrides}</p>
+            <p className={pendingSettings.removedOverrides > 0 ? "text-red-600 font-medium" : ""}>
+              {language === "ja" ? "削除する授業の個別変更" : "Lesson overrides to remove"}: {pendingSettings.removedOverrides}
+            </p>
+            {pendingSettings.keepOverrides && <p className="text-xs text-muted-foreground">{language === "ja" ? "個別変更があるコマでは、個別変更が基本時間割より優先されます。行事・日付のメモは保持します。" : "Individual overrides take precedence over the base timetable. Events and day notes are preserved."}</p>}
+          </div>
+        )}
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("wiz.back")}</AlertDialogCancel>
+          <AlertDialogAction onClick={() => {
+            if (!pendingSettings) return;
+            if (pendingSettings.sourceFile !== currentFile) {
+              setPendingSettings(null);
+              toast.error(language === "ja" ? "確認中に時間割が更新されました。もう一度変更内容を確認してください。" : "The timetable changed while reviewing. Please review again.");
+              return;
+            }
+            try {
+              const metaPatch = { school: school.trim(), year: `${academicYear}年度` };
+              if (pendingSettings.metadataOnly) updateSchoolMetadata(pendingSettings.semester, metaPatch);
+              else updateSettings(pendingSettings.semester, pendingSettings.from, pendingSettings.mode, pendingSettings.keepOverrides, metaPatch);
+              setPendingSettings(null);
+              toast.success(t("set.toastApplied"));
+              onClose();
+            } catch (error) {
+              toast.error(error instanceof Error ? error.message : String(error));
+            }
+          }}>{t("set.applyBtn")}</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+    </>
   );
 }

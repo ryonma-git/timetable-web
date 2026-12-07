@@ -42,14 +42,14 @@ export function Inspector() {
     customClasses,
     classList,
     mode,
-    subjects,
+    subjects: registeredSubjects,
     semester,
   } = useTimetable();
 
   // classListが空の場合はVALID_CLASSESにフォールバック
   const effectiveClassList = classList.length > 0 ? classList : [];
   const { gradeColors, subjectColors } = useGradeColors();
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   // {token} を変数で置換する簡易フォーマッタ（t()は補間非対応のため）
   const tf = (key: TranslationKey, vars: Record<string, string | number>) => {
     let s: string = t(key);
@@ -59,6 +59,15 @@ export function Inspector() {
   // "5/12(月) 3限" 形式の日付+時限ラベル（日付フォーマット自体は別対応）
   const pLabel = (d: string, p: number | string) => `${formatDateJP(d)} ${p}${t("audit.periodSuffix")}`;
 
+  const subjects = [...registeredSubjects];
+  const subjectNames = new Set(subjects.map(subject => subject.name));
+  effectiveEntries.forEach(entry => entry.periods.forEach(slot => {
+    if (slot.subject && !subjectNames.has(slot.subject)) {
+      subjectNames.add(slot.subject);
+      subjects.push({ name: slot.subject });
+    }
+  }));
+
   const isHomeroomMode = mode === 'homeroom';
   const isMultiSubjectMode = mode === 'multi_subject';
   const hasSubjects = subjects.length > 0;
@@ -67,8 +76,8 @@ export function Inspector() {
   // homeroomモードでは担任クラスを固定
   const homeroomClass = semester?.homeroomClass ?? null;
 
-  const [opMode, setOpMode] = useState<OpMode>("delete");
-  const [multiOpMode, setMultiOpMode] = useState<MultiOpMode>("delete");
+  const [opMode, setOpMode] = useState<OpMode>("add");
+  const [multiOpMode, setMultiOpMode] = useState<MultiOpMode>("add");
   const [newClass, setNewClass] = useState("");
   const [newSubject, setNewSubject] = useState("");
   const [reason, setReason] = useState("");
@@ -95,8 +104,23 @@ export function Inspector() {
       setConfirmOpen(false);
       setConfirmPreview(null);
       setPendingExecute(null);
+      setOpMode("add");
+      setNewClass(currentSlot?.class ?? (!currentSlot?.subject && isHomeroomMode ? homeroomClass ?? "" : ""));
+      setNewSubject(currentSlot?.subject ?? "");
+      setReason("");
+      setDstDate("");
+      setSwapDate("");
     }
-  }, [selectedCell]);
+  }, [selectedCell?.date, selectedCell?.period, currentSlot?.class, currentSlot?.subject]);
+
+  useEffect(() => {
+    if (multiSelectMode) {
+      setMultiOpMode("add");
+      setNewClass("");
+      setNewSubject("");
+      setReason("");
+    }
+  }, [multiSelectMode]);
 
   // ─── 複数選択モード: 選択コマのパース ─────────────────────────
   const parsedSelectedCells = Array.from(selectedCells).map(key => {
@@ -122,7 +146,7 @@ export function Inspector() {
           const slot = entryByDate.get(date)?.periods.find(p => p.period === period);
           return {
             label: pLabel(date, period),
-            fromDate: date, fromPeriod: period, fromClass: slot?.class ?? null,
+            fromDate: date, fromPeriod: period, fromClass: slot?.class ?? null, fromSubject: slot?.subject ?? null,
             toDate: date, toPeriod: period, toClass: null,
           };
         }),
@@ -164,8 +188,8 @@ export function Inspector() {
           const slot = entryByDate.get(date)?.periods.find(p => p.period === period);
           return {
             label: pLabel(date, period),
-            fromDate: date, fromPeriod: period, fromClass: slot?.class ?? null,
-            toDate: date, toPeriod: period, toClass: targetClass,
+            fromDate: date, fromPeriod: period, fromClass: slot?.class ?? null, fromSubject: slot?.subject ?? null,
+            toDate: date, toPeriod: period, toClass: targetClass ?? slot?.class ?? null, toSubject: targetSubject ?? slot?.subject ?? null,
           };
         }),
         warnings: [],
@@ -191,8 +215,8 @@ export function Inspector() {
           const slot = entryByDate.get(date)?.periods.find(p => p.period === period);
           return {
             label: pLabel(date, period),
-            fromDate: date, fromPeriod: period, fromClass: slot?.class ?? null,
-            toDate: date, toPeriod: period, toClass: slot?.class ?? null, toReason: reason,
+            fromDate: date, fromPeriod: period, fromClass: slot?.class ?? null, fromSubject: slot?.subject ?? null,
+            toDate: date, toPeriod: period, toClass: slot?.class ?? null, toSubject: slot?.subject ?? null, toReason: reason,
           };
         }),
         warnings: [],
@@ -219,8 +243,8 @@ export function Inspector() {
           const slot = entryByDate.get(date)?.periods.find(p => p.period === period);
           return {
             label: pLabel(date, period),
-            fromDate: date, fromPeriod: period, fromClass: slot?.class ?? null,
-            toDate: date, toPeriod: period, toClass: slot?.class ?? null,
+            fromDate: date, fromPeriod: period, fromClass: slot?.class ?? null, fromSubject: slot?.subject ?? null,
+            toDate: date, toPeriod: period, toClass: slot?.class ?? null, toSubject: subjectValue,
           };
         }),
         warnings: [],
@@ -251,7 +275,7 @@ export function Inspector() {
         description: tf("inspector.descDelete", { d: pLabel(date, period) }),
         items: [{
           label: "",
-          fromDate: date, fromPeriod: period, fromClass: currentClass, fromReason: currentSlot?.reason,
+          fromDate: date, fromPeriod: period, fromClass: currentClass, fromSubject: currentSubject, fromReason: currentSlot?.reason,
           toDate: date, toPeriod: period, toClass: null, toReason: reason || undefined,
         }],
         warnings: v.warnings,
@@ -264,26 +288,17 @@ export function Inspector() {
         setReason("");
       });
     } else if (opMode === "add") {
-      // 全モード共通: クラスと教科を独立に設定できる
-      // homeroomモード: newClassが空の場合はhomeroomClassを使用
-      const targetClass = newClass || (isHomeroomMode ? (homeroomClass ?? null) : null);
+      // The form is initialized from the selected cell; an explicit no-class choice is preserved.
+      const targetClass = newClass || null;
       const targetSubject = newSubject || null;
       // クラスも教科もない場合はエラー
       if (!targetClass && !targetSubject) {
         toast.error(t("inspector.errClassOrSubject"));
         return;
       }
-      let op;
-      if (targetClass && targetSubject) {
-        // クラスと教科両方設定
-        op = buildAddOp(date, period, targetClass, reason || undefined, targetSubject);
-      } else if (targetClass) {
-        // クラスのみ
-        op = buildAddOp(date, period, targetClass, reason || undefined, undefined);
-      } else {
-        // 教科のみ（クラスなし）
-        op = buildSetSubjectOp(date, period, currentClass, targetSubject);
-      }
+      const op = targetClass
+        ? buildAddOp(date, period, targetClass, reason || undefined, targetSubject)
+        : { ...buildSetSubjectOp(date, period, null, targetSubject), reason: reason || undefined };
       const v = validateOp(op);
       if (!v.valid) { toast.error(v.errors.join("\n")); return; }
       const displayLabel = [targetClass, targetSubject].filter(Boolean).join(' / ');
@@ -292,8 +307,8 @@ export function Inspector() {
         description: tf("inspector.descAdd", { d: pLabel(date, period) }),
         items: [{
           label: "",
-          fromDate: date, fromPeriod: period, fromClass: currentClass,
-          toDate: date, toPeriod: period, toClass: targetClass, toReason: reason || undefined,
+          fromDate: date, fromPeriod: period, fromClass: currentClass, fromSubject: currentSubject,
+          toDate: date, toPeriod: period, toClass: targetClass, toSubject: targetSubject, toReason: reason || undefined,
         }],
         warnings: v.warnings,
       };
@@ -302,10 +317,16 @@ export function Inspector() {
         const errors = audit.filter(a => a.level === "error");
         if (errors.length > 0) toast.error(errors.map(e => e.message).join("\n"));
         else toast.success(tf("inspector.okAdded", { label: displayLabel }));
-        setNewClass(""); setNewSubject(""); setReason("");
+        // Keep the committed class/subject selected even when only the reason changed.
+        // A changed slot is refreshed by the selection effect; unchanged values stay prefilled.
+        setReason("");
       });
     } else if (opMode === "move") {
       if (!dstDate) { toast.error(t("inspector.errSelectMoveDate")); return; }
+      if (dstDate === date && Number(dstPeriod) === period) {
+        toast.error(language === "ja" ? "移動先には別のコマを選んでください" : "Choose a different destination period");
+        return;
+      }
       const dstSlot = entryByDate.get(dstDate)?.periods.find(p => p.period === Number(dstPeriod));
       const ops = buildMoveOps(date, period, currentClass, dstDate, Number(dstPeriod), dstSlot?.class ?? null, reason || undefined, currentSubject);
       const preview: ChangePreview = {
@@ -314,16 +335,16 @@ export function Inspector() {
         items: [
           {
             label: t("inspector.moveFrom"),
-            fromDate: date, fromPeriod: period, fromClass: currentClass,
+            fromDate: date, fromPeriod: period, fromClass: currentClass, fromSubject: currentSubject,
             toDate: date, toPeriod: period, toClass: null,
           },
           {
             label: t("inspector.moveTo"),
-            fromDate: dstDate, fromPeriod: Number(dstPeriod), fromClass: dstSlot?.class ?? null,
-            toDate: dstDate, toPeriod: Number(dstPeriod), toClass: currentClass, toReason: reason || undefined,
+            fromDate: dstDate, fromPeriod: Number(dstPeriod), fromClass: dstSlot?.class ?? null, fromSubject: dstSlot?.subject ?? null,
+            toDate: dstDate, toPeriod: Number(dstPeriod), toClass: currentClass, toSubject: currentSubject, toReason: reason || undefined,
           },
         ],
-        warnings: dstSlot?.class ? [tf("inspector.moveOverwriteWarn", { to: pLabel(dstDate, dstPeriod), c: dstSlot.class })] : [],
+        warnings: dstSlot?.class || dstSlot?.subject ? [tf("inspector.moveOverwriteWarn", { to: pLabel(dstDate, dstPeriod), c: [dstSlot.class, dstSlot.subject].filter(Boolean).join(" / ") })] : [],
       };
       showConfirm("move", `移動: ${date} ${period}限 → ${dstDate} ${dstPeriod}限`, preview, () => {
         const audit = applyOps(ops, `移動: ${date} ${period}限 → ${dstDate} ${dstPeriod}限`);
@@ -334,6 +355,10 @@ export function Inspector() {
       });
     } else if (opMode === "swap") {
       if (!swapDate) { toast.error(t("inspector.errSelectSwapDate")); return; }
+      if (swapDate === date && Number(swapPeriod) === period) {
+        toast.error(language === "ja" ? "交換先には別のコマを選んでください" : "Choose a different period to swap");
+        return;
+      }
       const swapSlot = entryByDate.get(swapDate)?.periods.find(p => p.period === Number(swapPeriod));
       const ops = buildSwapOps(date, period, currentClass, swapDate, Number(swapPeriod), swapSlot?.class ?? null, reason || undefined, currentSubject, swapSlot?.subject);
       const preview: ChangePreview = {
@@ -342,13 +367,13 @@ export function Inspector() {
         items: [
           {
             label: pLabel(date, period),
-            fromClass: currentClass,
-            toClass: swapSlot?.class ?? null,
+            fromClass: currentClass, fromSubject: currentSubject,
+            toClass: swapSlot?.class ?? null, toSubject: swapSlot?.subject ?? null,
           },
           {
             label: pLabel(swapDate, swapPeriod),
-            fromClass: swapSlot?.class ?? null,
-            toClass: currentClass,
+            fromClass: swapSlot?.class ?? null, fromSubject: swapSlot?.subject ?? null,
+            toClass: currentClass, toSubject: currentSubject,
           },
         ],
         warnings: [],
@@ -367,8 +392,8 @@ export function Inspector() {
         description: tf("inspector.descReason", { d: pLabel(date, period) }),
         items: [{
           label: "",
-          fromDate: date, fromPeriod: period, fromClass: currentClass, fromReason: currentSlot?.reason,
-          toDate: date, toPeriod: period, toClass: currentClass, toReason: reason,
+          fromDate: date, fromPeriod: period, fromClass: currentClass, fromSubject: currentSubject, fromReason: currentSlot?.reason,
+          toDate: date, toPeriod: period, toClass: currentClass, toSubject: currentSubject, toReason: reason,
         }],
         warnings: [],
       };
@@ -386,15 +411,14 @@ export function Inspector() {
         description: tf("inspector.descSubject", { d: pLabel(date, period) }),
         items: [{
           label: "",
-          fromDate: date, fromPeriod: period, fromClass: currentClass,
-          toDate: date, toPeriod: period, toClass: currentClass,
+          fromDate: date, fromPeriod: period, fromClass: currentClass, fromSubject: currentSubject,
+          toDate: date, toPeriod: period, toClass: currentClass, toSubject: subjectValue,
         }],
         warnings: [],
       };
       showConfirm("add", `教科設定: ${date} ${period}限 → ${subjectValue ?? "なし"}`, preview, () => {
         applyOps([op], `教科設定: ${date} ${period}限 → ${subjectValue ?? "なし"}`);
         toast.success(subjectValue ? tf("inspector.okSubjectSet", { label: subjectValue }) : t("inspector.okSubjectDeleted"));
-        setNewSubject("");
       });
     }
   };
@@ -415,19 +439,19 @@ export function Inspector() {
   };
 
   const opModes: { id: OpMode; label: string }[] = [
-    { id: "delete", label: t("inspector.opDelete") },
-    { id: "add", label: t("inspector.opAdd") },
+    { id: "add", label: language === "ja" ? "変更・追加" : "Edit / add" },
     { id: "move", label: t("inspector.opMove") },
     { id: "swap", label: t("inspector.opSwap") },
     { id: "reason", label: t("inspector.opReason") },
     ...(showSubjectOp ? [{ id: "subject" as OpMode, label: t("inspector.opSubject") }] : []),
+    { id: "delete", label: t("inspector.opDelete") },
   ];
 
   const multiOpModes: { id: MultiOpMode; label: string }[] = [
-    { id: "delete", label: t("inspector.opDelete") },
-    { id: "add", label: t("inspector.opAdd") },
+    { id: "add", label: language === "ja" ? "変更・追加" : "Edit / add" },
     { id: "reason", label: t("inspector.opReason") },
     ...(showSubjectOp ? [{ id: "subject" as MultiOpMode, label: t("inspector.opSubject") }] : []),
+    { id: "delete", label: t("inspector.opDelete") },
   ];
 
   // 追加モードの初期クラス値: homeroomモードは担任クラスをデフォルトに設定
@@ -765,7 +789,7 @@ export function Inspector() {
                   {isHomeroomMode && <span className="ml-1 text-[10px] text-amber-600">{tf("inspector.homeroomHint", { c: homeroomClass ?? t("inspector.notSet") })}</span>}
                 </Label>
                 <Select
-                  value={newClass || (isHomeroomMode ? (homeroomClass ?? "__none__") : "__none__")}
+                  value={newClass || "__none__"}
                   onValueChange={v => setNewClass(v === "__none__" ? "" : v)}
                 >
                   <SelectTrigger className="h-8 text-sm">
@@ -806,9 +830,9 @@ export function Inspector() {
               />
               {dstDate && dstPeriod && (() => {
                 const dstSlot = entryByDate.get(dstDate)?.periods.find(p => p.period === Number(dstPeriod));
-                return dstSlot?.class ? (
+                return dstSlot?.class || dstSlot?.subject ? (
                   <div className="bg-amber-50 border border-amber-200 rounded p-2 text-xs text-amber-700">
-                    {tf("inspector.moveDestOccupied", { c: dstSlot.class })}
+                    {tf("inspector.moveDestOccupied", { c: [dstSlot.class, dstSlot.subject].filter(Boolean).join(" / ") })}
                   </div>
                 ) : null;
               })()}
@@ -829,7 +853,7 @@ export function Inspector() {
               {swapDate && swapPeriod && (
                 <div className="bg-muted/50 rounded p-2 text-xs text-muted-foreground">
                   {t("inspector.swapTo")}: <span className="font-medium text-foreground">
-                    {entryByDate.get(swapDate)?.periods.find(p => p.period === Number(swapPeriod))?.class ?? t("inspector.empty")}
+                    {[entryByDate.get(swapDate)?.periods.find(p => p.period === Number(swapPeriod))?.class, entryByDate.get(swapDate)?.periods.find(p => p.period === Number(swapPeriod))?.subject].filter(Boolean).join(" / ") || t("inspector.empty")}
                   </span>
                 </div>
               )}

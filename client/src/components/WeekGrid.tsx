@@ -14,6 +14,8 @@ import { useLanguage } from "@/contexts/LanguageContext";
 import { buildSwapOps, formatDate, getWeekDates, PeriodSlot, TimetableEntry, todayISO } from "@/lib/timetable";
 import { getClassColor, getSubjectColor } from "@/lib/gradeColors";
 import { cn } from "@/lib/utils";
+import { toast } from "sonner";
+import { buildLessonPlanLookup } from "@/lib/teachingPlanProgress";
 import { Filter, X, CalendarPlus, BookOpen, Users, ChevronLeft, ChevronRight, CalendarDays, Clock, Bot, FileJson, RotateCcw, CheckSquare, Settings2 } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
@@ -52,7 +54,7 @@ interface TouchDragState {
 
 export function WeekGrid() {
   const {
-    effectiveEntries,
+    effectiveEntries, statsEntries,
     currentWeekMonday,
     selectedCell, setSelectedCell,
     multiSelectMode, setMultiSelectMode, selectedCells, toggleSelectedCell, selectCellRange, clearSelectedCells,
@@ -159,68 +161,21 @@ export function WeekGrid() {
   const holidayNameMap = new Map(holidays.map(h => [h.date, h.name ?? t("weekGrid.schoolClosed")]));
 
   // 指導計画ルックアップ: "class|subject|date|period" → { lessonNo, content, unitName }
-  const lessonPlanLookup = useMemo(() => {
-    const map = new Map<string, { lessonNo: number; content: string; unitName: string }>();
-    if (!teachingPlans?.length) return map;
-    // TimetableEntry[] を PeriodSlot+date のフラットリストに変換
-    const flatSlots = effectiveEntries.flatMap(e =>
-      e.periods.map(p => ({ date: e.date, period: p.period, cls: p.class, subject: p.subject }))
-    );
-    for (const plan of teachingPlans) {
-      // v89: 計画レイアウト（単元順 × plannedPeriods）を導出し、lessonがない行の単元名として使用
-      const plannedUnitIds: string[] = [];
-      for (const unit of plan.units) {
-        for (let i = 0; i < (unit.plannedPeriods || 0); i++) {
-          plannedUnitIds.push(unit.id);
-        }
-      }
+  const lessonPlanLookup = useMemo(() => buildLessonPlanLookup(teachingPlans, statsEntries), [teachingPlans, statsEntries]);
 
-      const gradePrefix = plan.grade.endsWith("年") ? plan.grade : plan.grade + "年";
-      const classesInPlan = new Set(
-        flatSlots
-          .filter(s => s.subject === plan.subject && s.cls?.startsWith(gradePrefix))
-          .map(s => s.cls!)
-      );
-      for (const cls of Array.from(classesInPlan)) {
-        const classSlots = flatSlots
-          .filter(s => s.cls === cls && s.subject === plan.subject)
-          .sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.period - b.period);
-        // v107: 単元内通し番号(unitPeriod)をクラスごとに動的カウントし、
-        //       単元マスター(unit.lessons[period].content)へのフォールバックを実装
-        const unitCounts = new Map<string, number>();
-        classSlots.forEach((slot, idx) => {
-          const lesson = plan.lessons[idx];
-          // 実績unitId → 計画unitId の順でフォールバック
-          const effectiveUnitId = lesson?.unitId || plannedUnitIds[idx] || "";
-          const unit = effectiveUnitId ? plan.units.find(u => u.id === effectiveUnitId) : undefined;
-
-          let unitPeriod = 0;
-          if (effectiveUnitId) {
-            const c = (unitCounts.get(effectiveUnitId) ?? 0) + 1;
-            unitCounts.set(effectiveUnitId, c);
-            unitPeriod = c;
-          }
-
-          // 内容解決: クラス別override → 個別lesson → 単元マスター
-          let content = lesson?.classOverrides?.[cls]?.content
-            || lesson?.content
-            || "";
-          if (!content && unit && unitPeriod > 0) {
-            content = unit.lessons?.find(l => l.period === unitPeriod)?.content ?? "";
-          }
-          const unitName = unit?.name ?? "";
-          // 表示すべき情報がなければスキップ
-          if (!content && !unitName) return;
-          map.set(`${cls}|${plan.subject}|${slot.date}|${slot.period}`, {
-            lessonNo: idx + 1,
-            content,
-            unitName,
-          });
-        });
-      }
-    }
-    return map;
-  }, [teachingPlans, effectiveEntries]);
+  const toggleWeekend = (day: 'saturday' | 'sunday') => {
+    try { toggleWeekendDay(formatDate(currentWeekMonday), day); }
+    catch (error) { toast.error((error as Error).message); }
+  };
+  const changePattern = (monday: string, index: number | null) => {
+    try { updateWeekPatternOverride(monday, index); }
+    catch (error) { toast.error((error as Error).message); }
+  };
+  const applySwap = useCallback((ops: Parameters<typeof applyOps>[0], description: string) => {
+    const result = applyOps(ops, description);
+    const error = result.find(item => item.level === 'error');
+    if (error) toast.error(error.message);
+  }, [applyOps]);
 
   // Determine if this week shows Saturday/Sunday
   const weekMondayStr = formatDate(currentWeekMonday);
@@ -266,7 +221,7 @@ export function WeekGrid() {
     const dstClass = dstSlot.class;
     const dstSubject = dstSlot.subject;
     const ops = buildSwapOps(srcDate, srcPeriod, srcClass, dstDate, dstPeriod, dstClass, undefined, srcSubject, dstSubject);
-    applyOps(ops, `交換: ${srcDate} ${srcPeriod}限 ↔ ${dstDate} ${dstPeriod}限`);
+    applySwap(ops, `交換: ${srcDate} ${srcPeriod}限 ↔ ${dstDate} ${dstPeriod}限`);
     setDragState(null);
     setDragOver(null);
   };
@@ -360,13 +315,13 @@ export function WeekGrid() {
         undefined,
         drag.srcSubject, dstSlot.subject
       );
-      applyOps(ops, `交換: ${drag.srcDate} ${drag.srcPeriod}限 ↔ ${cell.date} ${cell.period}限`);
+      applySwap(ops, `交換: ${drag.srcDate} ${drag.srcPeriod}限 ↔ ${cell.date} ${cell.period}限`);
     }
 
     touchDragRef.current = null;
     setTouchDrag(null);
     setTouchDragOver(null);
-  }, [getCellAtPoint, getSlot, applyOps]);
+  }, [getCellAtPoint, getSlot, applySwap]);
 
   const handleTouchCancel = useCallback(() => {
     if (touchTimerRef.current) {
@@ -507,7 +462,7 @@ export function WeekGrid() {
                         return (
                           <button
                             key={i}
-                            onClick={() => updateWeekPatternOverride(mondayStr, i)}
+                            onClick={() => changePattern(mondayStr, i)}
                             className={cn(
                               "text-left text-sm px-3 py-1.5 rounded-md transition-colors",
                               weekPatternIdx === i
@@ -522,7 +477,7 @@ export function WeekGrid() {
                     </div>
                     {semester.weekPatternOverrides?.[mondayStr] !== undefined && (
                       <button
-                        onClick={() => updateWeekPatternOverride(mondayStr, null)}
+                        onClick={() => changePattern(mondayStr, null)}
                         className="mt-2 flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
                       >
                         <RotateCcw className="w-3 h-3" />
@@ -858,7 +813,7 @@ export function WeekGrid() {
                         <input
                           type="checkbox"
                           checked={!!weekOverride.saturday}
-                          onChange={() => toggleWeekendDay(weekMondayStr, 'saturday')}
+                          onChange={() => toggleWeekend('saturday')}
                           className="w-3.5 h-3.5"
                         />
                         <span>{t("weekGrid.saturdayClass")}</span>
@@ -869,7 +824,7 @@ export function WeekGrid() {
                         <input
                           type="checkbox"
                           checked={!!weekOverride.sunday}
-                          onChange={() => toggleWeekendDay(weekMondayStr, 'sunday')}
+                          onChange={() => toggleWeekend('sunday')}
                           className="w-3.5 h-3.5"
                         />
                         <span>{t("weekGrid.sundayClass")}</span>
@@ -1003,6 +958,7 @@ export function WeekGrid() {
                 </td>
                 {weekDates.map(date => {
                   const slot = getSlot(date, period);
+                  const isEditable = entryByDate.has(date) && (!semester || (date >= semester.startDate && date <= semester.endDate));
                   const isToday = date === today;
                   const isSelected = selectedCell?.date === date && selectedCell?.period === period;
                   const cellKey = `${date}|${period}`;
@@ -1053,8 +1009,14 @@ export function WeekGrid() {
                       <div
                         data-date={date}
                         data-period={String(period)}
-                        draggable={!multiSelectMode}
+                        role="button"
+                        tabIndex={isEditable ? 0 : -1}
+                        aria-disabled={!isEditable}
+                        aria-label={`${date} ${period}限 ${slot.class ?? ""} ${slot.subject ?? "空きコマ"}`}
+                        onKeyDown={e => { if (isEditable && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.currentTarget.click(); } }}
+                        draggable={isEditable && !multiSelectMode}
                         onClick={(e) => {
+                          if (!isEditable) return;
                           if (multiSelectMode) {
                             // スマホ複数選択モード: 通常タップでトグル、Shiftで範囲選択
                             if (e.shiftKey && lastClickedCellRef.current) {
@@ -1094,11 +1056,11 @@ export function WeekGrid() {
                             lastClickedCellRef.current = { date, period };
                           }
                         }}
-                        onDragStart={() => handleDragStart(date, period, slot.class, slot.subject)}
+                        onDragStart={() => isEditable && handleDragStart(date, period, slot.class, slot.subject)}
                         onDragOver={e => handleDragOver(e, date, period)}
                         onDrop={e => handleDrop(e, date, period)}
                         onDragEnd={handleDragEnd}
-                        onTouchStart={e => handleTouchStart(
+                        onTouchStart={e => isEditable && handleTouchStart(
                           e, date, period, slot.class, slot.subject,
                           touchLabel, touchLabelSub,
                           cellColors?.bg, cellColors?.text

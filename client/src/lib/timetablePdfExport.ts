@@ -2,16 +2,18 @@
 // jsPDF直接描画 + NotoSansJP埋め込みによるPDF/PNGエクスポート
 // SVG/Canvas不使用のため軽量・確実に動作する
 
+import { loadPdfJapaneseFont, assertPdfTextSupported } from "./pdfFont";
+import { exportLessonLabel, exportWeekDates, exportWeekEndLabel } from "./exportDisplay";
 import { jsPDF } from "jspdf";
 import type { GradeColorDef } from "./gradeColors";
 import { getClassColor } from "./gradeColors";
-import { getWeekDates, formatDate } from "./timetable";
 
 // ─── Types ────────────────────────────────────────────────────
 
 interface PeriodSlot {
   period: number;
   class: string | null;
+  subject?: string | null;
   reason?: string;
 }
 
@@ -42,12 +44,6 @@ export interface PdfExportOptions {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────
-
-function addDays(date: Date, days: number): Date {
-  const d = new Date(date);
-  d.setDate(d.getDate() + days);
-  return d;
-}
 
 function isoToDate(iso: string): Date {
   return new Date(iso + "T00:00:00");
@@ -103,24 +99,6 @@ function parseColor(color: string | undefined): [number, number, number] {
   return [220, 220, 220]; // fallback light gray
 }
 
-// ─── Font loader (lazy, cached) ──────────────────────────────
-
-let _fontBase64: string | null = null;
-let _fontLoading: Promise<string> | null = null;
-
-async function loadFont(): Promise<string> {
-  if (_fontBase64) return _fontBase64;
-  if (_fontLoading) return _fontLoading;
-
-  _fontLoading = (async () => {
-    const { NOTO_SANS_JP_BASE64 } = await import("./notoSansJpFont");
-    _fontBase64 = NOTO_SANS_JP_BASE64;
-    return _fontBase64;
-  })();
-
-  return _fontLoading;
-}
-
 // ─── Main export function ─────────────────────────────────────
 
 export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> {
@@ -143,7 +121,7 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
   if (weeksToPrint.length === 0) return;
 
   // Load font
-  const fontBase64 = await loadFont();
+  const fontBase64 = await loadPdfJapaneseFont();
 
   // Page size: A4
   const pageW = orientation === "landscape" ? 297 : 210; // mm
@@ -159,6 +137,11 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
   doc.addFileToVFS("NotoSansJP.ttf", fontBase64);
   doc.addFont("NotoSansJP.ttf", "NotoSansJP", "normal");
   doc.setFont("NotoSansJP");
+  const fontMetadata = doc.getFont().metadata as unknown as { characterToGlyph: (code: number) => number };
+  const drawText = (...args: Parameters<typeof doc.text>) => {
+    assertPdfTextSupported(args[0], code => fontMetadata.characterToGlyph(code));
+    return doc.text(...args);
+  };
 
   // Layout constants
   const margin = 8;
@@ -180,10 +163,9 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
 
     const mondayStr = weeksToPrint[wIdx];
     const monday = isoToDate(mondayStr);
-    const fri = addDays(monday, 4);
-    const weekDates = getWeekDates(monday, { includeSaturday: false, includeSunday: false });
+    const weekDates = exportWeekDates(mondayStr, effectiveEntries);
 
-    const weekLabel = `${monday.getFullYear()}年 ${monday.getMonth() + 1}月${monday.getDate()}日（月）〜 ${fri.getMonth() + 1}月${fri.getDate()}日（金）`;
+    const weekLabel = `${monday.getFullYear()}年 ${monday.getMonth() + 1}月${monday.getDate()}日（月）〜 ${exportWeekEndLabel(weekDates, "ja")}`;
     const filterSuffix = filterClass !== "__all__" ? " — " + filterClass : "";
     const fullTitle = title + filterSuffix;
 
@@ -191,12 +173,12 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
     // タイトル（左上）
     doc.setFontSize(15);
     doc.setTextColor(20, 20, 20);
-    doc.text(fullTitle, margin, margin + 8);
+    drawText(fullTitle, margin, margin + 8);
 
     // 日付（右上）
     doc.setFontSize(11);
     doc.setTextColor(80, 80, 80);
-    doc.text(weekLabel, pageW - margin, margin + 8, { align: "right" });
+    drawText(weekLabel, pageW - margin, margin + 8, { align: "right" });
 
     // Header underline
     doc.setDrawColor(40, 40, 40);
@@ -207,7 +189,7 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
     if (weeksToPrint.length > 1) {
       doc.setFontSize(8);
       doc.setTextColor(180, 180, 180);
-      doc.text(`${wIdx + 1} / ${weeksToPrint.length}`, pageW / 2, pageH - 4, { align: "center" });
+      drawText(`${wIdx + 1} / ${weeksToPrint.length}`, pageW / 2, pageH - 4, { align: "center" });
     }
 
     // ── Column widths ──────────────────────────────────────────────────────
@@ -224,7 +206,7 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
     doc.rect(margin, dayHeaderTop, periodColW, dayHeaderH, "FD");
     doc.setFontSize(10);
     doc.setTextColor(120, 120, 120);
-    doc.text("時限", margin + periodColW / 2, dayHeaderTop + dayHeaderH / 2 + 3, { align: "center" });
+    drawText("時限", margin + periodColW / 2, dayHeaderTop + dayHeaderH / 2 + 3, { align: "center" });
 
     for (let dIdx = 0; dIdx < weekDates.length; dIdx++) {
       const date = weekDates[dIdx];
@@ -240,13 +222,13 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
       doc.setFontSize(12);
       doc.setTextColor(isHoliday ? 200 : 30, isHoliday ? 30 : 30, isHoliday ? 30 : 30);
       const dateStr = `${d.getMonth() + 1}/${d.getDate()}（${dayLabel}）`;
-      doc.text(dateStr, x + dayColW / 2, dayHeaderTop + 5.5, { align: "center" });
+      drawText(dateStr, x + dayColW / 2, dayHeaderTop + 5.5, { align: "center" });
 
       if (isHoliday) {
         const hName = holidayNameMap.get(date) ?? "休校";
         doc.setFontSize(8);
         doc.setTextColor(180, 30, 30);
-        doc.text(hName, x + dayColW / 2, dayHeaderTop + 9.5, { align: "center" });
+        drawText(hName, x + dayColW / 2, dayHeaderTop + 9.5, { align: "center" });
       }
     }
 
@@ -265,10 +247,10 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
        doc.rect(margin, rowTop, periodColW, periodRowH, "FD");
       doc.setFontSize(17);
       doc.setTextColor(80, 80, 80);
-      doc.text(`${period}`, margin + periodColW / 2, rowTop + periodRowH / 2 + 1.5, { align: "center" });
+      drawText(`${period}`, margin + periodColW / 2, rowTop + periodRowH / 2 + 1.5, { align: "center" });
       doc.setFontSize(9);
       doc.setTextColor(160, 160, 160);
-      doc.text("限", margin + periodColW / 2, rowTop + periodRowH / 2 + 7, { align: "center" });
+      drawText("限", margin + periodColW / 2, rowTop + periodRowH / 2 + 7, { align: "center" });
 
       // Day cells
       for (let dIdx = 0; dIdx < weekDates.length; dIdx++) {
@@ -278,6 +260,7 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
         const slot = entry?.periods.find(p => p.period === period) ?? { period, class: null };
         const isFiltered = filterClass !== "__all__" && slot.class !== filterClass;
         const displayClass = isFiltered ? null : slot.class;
+        const displayLesson = isFiltered ? "" : exportLessonLabel(slot);
         const displayReason = isFiltered ? null : slot.reason;
 
         const x = margin + periodColW + dIdx * dayColW;
@@ -296,18 +279,18 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
         doc.setLineWidth(0.2);
         doc.rect(x, rowTop, dayColW, periodRowH, "FD");
 
-        if (displayClass) {
-          const textRgb = parseColor(colors?.text);
+        if (displayLesson) {
+          const textRgb = parseColor(colors?.text ?? "#333333");
           doc.setFontSize(16);
           doc.setTextColor(...textRgb);
           // Wrap long class names
           const maxW = dayColW - 4;
-          const lines = doc.splitTextToSize(displayClass, maxW);
+          const lines = doc.splitTextToSize(displayLesson, maxW);
           const lineH = 6;
           const totalH = lines.length * lineH;
           const startY = rowTop + (periodRowH - totalH) / 2 + lineH * 0.85;
           lines.forEach((line: string, i: number) => {
-            doc.text(line, x + dayColW / 2, startY + i * lineH, { align: "center" });
+            drawText(line, x + dayColW / 2, startY + i * lineH, { align: "center" });
           });
 
           if (showReason && displayReason) {
@@ -316,13 +299,13 @@ export async function exportTimetablePdf(opts: PdfExportOptions): Promise<void> 
             const reasonLines = doc.splitTextToSize(displayReason, maxW);
             const reasonY = startY + lines.length * lineH + 1.5;
             reasonLines.slice(0, 2).forEach((line: string, i: number) => {
-              doc.text(line, x + dayColW / 2, reasonY + i * 3.5, { align: "center" });
+              drawText(line, x + dayColW / 2, reasonY + i * 3.5, { align: "center" });
             });
           }
         } else if (showEmptyCells && !isHoliday) {
           doc.setFontSize(10);
           doc.setTextColor(200, 200, 200);
-          doc.text("—", x + dayColW / 2, rowTop + periodRowH / 2 + 2.5, { align: "center" });
+          drawText("—", x + dayColW / 2, rowTop + periodRowH / 2 + 2.5, { align: "center" });
         }
       }
     }

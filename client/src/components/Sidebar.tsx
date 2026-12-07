@@ -45,22 +45,23 @@ import { ColorSettingsDialog } from "@/components/ColorSettingsDialog";
 import { NewFileWizard } from "@/components/NewFileWizard";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { HolidaySettingsDialog } from "@/components/HolidaySettingsDialog";
-import { ExportDialog } from "@/components/ExportDialog";
 import { SubjectSettingsDialog } from "@/components/SubjectSettingsDialog";
 import { SamplePickerDialog } from "@/components/SamplePickerDialog";
 import { DriveBackupDialog } from "@/components/DriveBackupDialog";
 import { SyncSettingsDialog } from "@/components/SyncSettingsDialog";
 import { useSync } from "@/contexts/SyncContext";
+import { inTimetableWebView, usesAccountSync } from "@/lib/googleAccount";
 import { DriveServerLinkRow } from "@/components/DriveServerLinkRow";
 import { ShareTemplateDialog } from "@/components/ShareTemplateDialog";
-import { TIMETABLE_FILE_EXT } from "@/lib/timetableFile";
+import { isTimetableFileName } from "@/lib/timetableFile";
+import { timetableShortcut } from "@/lib/editorUi";
 import { useSidebarStyle, type SidebarStyle } from "@/hooks/useSidebarStyle";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { Share2, Smartphone } from "lucide-react";
 
-export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBottomSheet?: boolean } = {}) {
+export function Sidebar({ onClose, isBottomSheet, registerGlobalActions = true }: { onClose?: () => void; isBottomSheet?: boolean; registerGlobalActions?: boolean } = {}) {
   const {
-    isLoaded, isDirty, loadedFileName, currentFile,
+    isLoaded, isDirty, loadedFileName, currentFile, currentSnapshot,
     loadFromNativeFile, loadFromZip,
     saveFile,
     loadTimetableFile,
@@ -90,6 +91,7 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
     logout,
     relogin,
     requestCookieAccess,
+    accountStatus,
     syncToDrive,
     backupToMyDrive,
     loadFromDrive,
@@ -105,39 +107,38 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
   const [settingsInitialStep, setSettingsInitialStep] = useState<1 | 2 | 3 | 4 | undefined>(undefined);
   const [showSyncDialog, setShowSyncDialog] = useState(false);
   const { config: syncConfig } = useSync();
+  const managedSync = usesAccountSync(accountStatus);
   const syncEnabled = syncConfig.enabled;
   const [showHolidaySettings, setShowHolidaySettings] = useState(false);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [datePickerValue, setDatePickerValue] = useState("");
-  const [showExportDialog, setShowExportDialog] = useState(false);
   const [showSubjectSettings, setShowSubjectSettings] = useState(false);
   const [showSamplePicker, setShowSamplePicker] = useState(false);
   const [showDriveBackup, setShowDriveBackup] = useState(false);
   const [showShareTemplate, setShowShareTemplate] = useState(false);
 
-  // Keyboard shortcut: Ctrl/Cmd+S to save
+  // Only the primary sidebar registers global actions; the mobile copy is presentation only.
   useEffect(() => {
+    if (!registerGlobalActions) return;
     const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "s") {
-        e.preventDefault();
-        if (isLoaded) saveFile();
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "z") {
-        e.preventDefault();
-        if (canUndo) undo();
-      }
-      if ((e.metaKey || e.ctrlKey) && (e.key === "y" || (e.shiftKey && e.key === "z"))) {
-        e.preventDefault();
-        if (canRedo) redo();
-      }
+      if (!(e.metaKey || e.ctrlKey) || e.defaultPrevented) return;
+      const target = e.target;
+      const editingText = target instanceof HTMLElement && !!target.closest("input, textarea, [contenteditable='true']");
+      const action = timetableShortcut(e.key, e.metaKey || e.ctrlKey, e.shiftKey, editingText);
+      if (!action) return;
+      e.preventDefault();
+      if (action === "save" && isLoaded) saveFile();
+      else if (action === "redo" && canRedo) redo();
+      else if (action === "undo" && canUndo) undo();
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [isLoaded, saveFile, canUndo, undo, canRedo, redo]);
+  }, [registerGlobalActions, isLoaded, saveFile, canUndo, undo, canRedo, redo]);
 
   // ネイティブ（Macラッパー）メニューからの操作を受け付けるブリッジ
   // 例: window.dispatchEvent(new CustomEvent("app:menu", { detail: "tab:stats" }))
   useEffect(() => {
+    if (!registerGlobalActions) return;
     const TAB_ACTIONS = {
       "tab:grid": "grid",
       "tab:stats": "stats",
@@ -161,34 +162,24 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
         case "file:samples": setShowSamplePicker(true); break;
         case "dialog:settings": setSettingsInitialStep(undefined); setShowSettings(true); break;
         case "dialog:settings:grid": setSettingsInitialStep(3); setShowSettings(true); break;
+        case "dialog:settings:subjects": setSettingsInitialStep(4); setShowSettings(true); break;
         case "dialog:subjects": setShowSubjectSettings(true); break;
         case "dialog:holidays": setShowHolidaySettings(true); break;
         case "dialog:shareTemplate": setShowShareTemplate(true); break;
         case "dialog:driveBackup": setShowDriveBackup(true); break;
+        case "dialog:sync": setShowSyncDialog(true); break;
       }
     };
     window.addEventListener("app:menu", handler);
     return () => window.removeEventListener("app:menu", handler);
-  }, [isLoaded, saveFile, setActiveTab, navigateWeek, goToToday]);
-
-  // 自動同期: isDirty が false になった（ローカル保存完了）タイミングで Drive に自動アップロード
-  const prevIsDirtyRef = useRef(isDirty);
-  useEffect(() => {
-    const wasJustSaved = prevIsDirtyRef.current === true && isDirty === false;
-    prevIsDirtyRef.current = isDirty;
-    if (wasJustSaved && isLoggedIn && isLoaded && currentFile) {
-      syncToDrive(currentFile, allOps, activeSemesterIndex).catch(() => {
-        // エラーはsyncStatusに反映されるのでここでは何もしない
-      });
-    }
-  }, [isDirty, isLoggedIn, isLoaded, currentFile, allOps, activeSemesterIndex, syncToDrive]);
+  }, [registerGlobalActions, isLoaded, saveFile, setActiveTab, navigateWeek, goToToday]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setLoading(true);
     try {
-      if (file.name.endsWith(TIMETABLE_FILE_EXT)) {
+      if (isTimetableFileName(file.name)) {
         const result = await loadFromNativeFile(file);
         toast.success(`${t("toast.loaded")}: ${file.name}`);
         result.warnings.forEach((w: string) => toast.warning(w));
@@ -217,7 +208,7 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
     if (!file) return;
     setLoading(true);
     try {
-      if (file.name.endsWith(TIMETABLE_FILE_EXT)) {
+      if (isTimetableFileName(file.name)) {
         const result = await loadFromNativeFile(file);
         toast.success(`${t("toast.loaded")}: ${file.name}`);
         result.warnings.forEach((w: string) => toast.warning(w));
@@ -237,27 +228,27 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
 
   const handleSave = () => {
     saveFile();
-    toast.success(t("toast.saved"));
+    toast.success(language === "ja" ? "ファイルのダウンロードを開始しました" : "File download started");
   };
 
   const handleDriveSave = async () => {
-    if (!currentFile) return;
+    if (!currentSnapshot) return;
     setDriveLoading(true);
     try {
-      await syncToDrive(currentFile, allOps, activeSemesterIndex);
+      await syncToDrive(currentSnapshot, allOps, activeSemesterIndex);
       toast.success(t("toast.driveSaved"));
-    } catch {
-      toast.error(t("toast.driveSaveFailed"));
+    } catch (error) {
+      toast.error(t("toast.driveSaveFailed"), { description: error instanceof Error ? error.message : undefined });
     } finally {
       setDriveLoading(false);
     }
   };
 
   const handleDriveBackup = async () => {
-    if (!currentFile) return;
+    if (!currentSnapshot) return;
     setDriveLoading(true);
     try {
-      const result = await backupToMyDrive(currentFile, allOps, activeSemesterIndex);
+      const result = await backupToMyDrive(currentSnapshot, allOps, activeSemesterIndex);
       if (result) {
         toast.success(
           <div>
@@ -338,6 +329,7 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
           {onClose && (
             <button
               onClick={onClose}
+              aria-label={language === "ja" ? "メニューを閉じる" : "Close menu"}
               className="lg:hidden p-1 rounded hover:bg-sidebar-accent transition-colors shrink-0"
             >
               <X size={16} className="text-sidebar-foreground/60" />
@@ -351,7 +343,6 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
         <input
           ref={fileInputRef}
           type="file"
-          accept={`${TIMETABLE_FILE_EXT},.zip`}
           className="hidden"
           onChange={handleFileChange}
         />
@@ -379,6 +370,16 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
           {loading ? t("common.loading") : t("sidebar.openFile")}
         </button>
 
+        <button
+          onClick={() => window.dispatchEvent(new Event("app:restoreLocal"))}
+          className="w-full flex items-center gap-2 px-3 py-2 rounded-md
+                     bg-sidebar-accent hover:bg-sidebar-accent/80 text-sidebar-foreground
+                     text-xs font-medium transition-colors duration-150 border border-sidebar-border"
+        >
+          <RotateCcw size={13} />
+          {t("sidebar.restoreLocal")}
+        </button>
+
         {/* Save */}
         {isLoaded && (
           <Tooltip>
@@ -392,7 +393,7 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
                   }`}
               >
                 <Save size={13} />
-                <span>{isDirty ? t("sidebar.saveWithUnsaved") : t("common.saved")}</span>
+                <span>{language === "ja" ? (isDirty ? "ファイルとして保存 •" : "ファイルとして保存") : (isDirty ? "Save a file copy •" : "Save a file copy")}</span>
                 {isDirty && (
                   <span className="ml-auto w-2 h-2 rounded-full bg-amber-400 shrink-0" />
                 )}
@@ -433,33 +434,42 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
           {t("sidebar.loadSample")}
         </button>
 
-        {/* ─── スマホ連動（自宅サーバ同期） ─── */}
+        {/* ─── 端末間の同期 ─── */}
         <div className="border-t border-sidebar-border/50 pt-2 mt-1 space-y-1.5">
           <button
             onClick={() => setShowSyncDialog(true)}
+            aria-description={language === "ja" ? (syncEnabled ? "同期オン" : "同期オフ") : (syncEnabled ? "Sync on" : "Sync off")}
             className="w-full flex items-center gap-2 px-3 py-2 rounded-md
                        bg-sidebar-accent hover:bg-sidebar-accent/80 text-sidebar-foreground/80
                        text-xs font-medium transition-colors duration-150 border border-sidebar-border"
           >
             <Smartphone size={13} className="text-indigo-400" />
-            スマホ連動
+            {language === "ja" ? "端末間で同期" : "Sync across devices"}
             <span
+              aria-hidden="true"
               className={`ml-auto h-2 w-2 rounded-full ${
                 syncEnabled ? "bg-emerald-500" : "bg-sidebar-foreground/25"
               }`}
-              title={syncEnabled ? "同期ON" : "同期OFF"}
             />
           </button>
         </div>
 
-        {/* ─── Google Drive 連携 ─── */}
-        <div className="border-t border-sidebar-border/50 pt-2 mt-1 space-y-1.5">
+        {managedSync && !inTimetableWebView() && <details className="px-1 text-xs text-sidebar-foreground/70">
+          <summary className="cursor-pointer py-1">{language === "ja" ? "その他の保存方法" : "Other ways to save"}</summary>
+          <button onClick={() => setShowDriveBackup(true)}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left hover:bg-sidebar-accent">
+            <CloudUpload size={13} />
+            {language === "ja" ? "Google ドライブにバックアップ" : "Back up to Google Drive"}
+          </button>
+        </details>}
+
+        {!managedSync && accountStatus && <div className="border-t border-sidebar-border/50 pt-2 mt-1 space-y-1.5">
           <p className="text-[10px] text-sidebar-foreground/40 font-medium uppercase tracking-wider flex items-center gap-1 px-1">
             <Cloud size={9} />
             Google Drive
           </p>
 
-          <DriveServerLinkRow />
+          {syncConfig.token && <DriveServerLinkRow />}
 
           {isRestoringLogin ? (
             /* サイレントログイン復元中 */
@@ -645,7 +655,10 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
               )}
             </>
           )}
-        </div>
+          {!isLoggedIn && syncError && (
+            <p role="alert" className="text-[10px] leading-relaxed text-red-400 px-1 break-words">{syncError}</p>
+          )}
+        </div>}
       </div>
 
       {/* Navigation - 常に表示、スクロールしない */}
@@ -806,14 +819,14 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
               CSV
             </button>
             <button
-              onClick={() => setShowExportDialog(true)}
+              onClick={() => window.dispatchEvent(new CustomEvent("app:menu", { detail: "dialog:export" }))}
               className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[11px] text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent transition-colors"
             >
               <FileText size={12} />
               {t("sidebar.pdfExcel")}
             </button>
             <button
-              onClick={() => setShowExportDialog(true)}
+              onClick={() => window.dispatchEvent(new CustomEvent("app:menu", { detail: "dialog:gcal" }))}
               className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[11px] text-blue-400 hover:text-blue-300 hover:bg-sidebar-accent transition-colors font-medium"
             >
               <CalendarDays size={12} />
@@ -822,21 +835,32 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
           </div>
         </div>
       )}
-      {showExportDialog && (
-        <ExportDialog open={showExportDialog} onClose={() => setShowExportDialog(false)} />
-      )}
 
       {/* Settings */}
       <div className="px-3 py-3 border-t border-sidebar-border space-y-1">
         {isLoaded && (
           <>
             <button
-              onClick={() => setShowSettings(true)}
+              onClick={() => { setSettingsInitialStep(1); setShowSettings(true); }}
               className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[11px]
                          text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent transition-colors"
             >
               <Settings size={12} />
               {t("sidebar.semesterSettings")}
+            </button>
+            <button
+              onClick={() => { setSettingsInitialStep(3); setShowSettings(true); }}
+              className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[11px] text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent"
+            >
+              <TableProperties size={12} />
+              {language === "ja" ? "基本時間割を変更" : "Edit base timetable"}
+            </button>
+            <button
+              onClick={() => { setSettingsInitialStep(4); setShowSettings(true); }}
+              className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[11px] text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent"
+            >
+              <BookOpen size={12} />
+              {language === "ja" ? "基本の教科配置を変更" : "Edit base subjects"}
             </button>
             <button
               onClick={() => setShowHolidaySettings(true)}
@@ -846,8 +870,7 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
               <CalendarDays size={12} />
               {t("sidebar.holidaySettings")}
             </button>
-            {(mode === 'homeroom' || mode === 'multi_subject') && (
-              <button
+            <button
                 onClick={() => setShowSubjectSettings(true)}
                 className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[11px]
                            text-amber-400/80 hover:text-amber-400 hover:bg-sidebar-accent transition-colors"
@@ -855,7 +878,6 @@ export function Sidebar({ onClose, isBottomSheet }: { onClose?: () => void; isBo
                 <BookOpen size={12} />
                 {t("sidebar.subjectManagement")}
               </button>
-            )}
             <button
               onClick={() => setShowShareTemplate(true)}
               className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[11px]

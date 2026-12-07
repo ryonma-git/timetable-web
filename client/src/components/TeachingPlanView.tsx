@@ -6,6 +6,8 @@ import { nanoid } from "nanoid";
 import { useTimetable } from "@/contexts/TimetableContext";
 import { GradeSubjectPlan, TeachingUnit, LessonPlanEntry, ClassLessonOverride } from "@/lib/timetableFile";
 import { TimetableEntry } from "@/lib/timetable";
+import { computeClassLessonSlots, computeClassPlanProgress, mapPlanRowsToSlots, type ClassPlanProgress, type ClassPlanRow, type ClassPlanRowStatus } from "@/lib/teachingPlanProgress";
+export { computeClassPlanProgress } from "@/lib/teachingPlanProgress";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -39,22 +41,6 @@ function tpf(t: TFn, key: TranslationKey, vars: Record<string, string | number>)
 
 // ─── 計算ロジック ─────────────────────────────────────────────
 
-function computeClassLessonSlots(
-  effectiveEntries: TimetableEntry[],
-  targetClass: string,
-  targetSubject: string,
-): Array<{ date: string; period: number; weekday_jp: string }> {
-  const slots: Array<{ date: string; period: number; weekday_jp: string }> = [];
-  for (const entry of effectiveEntries) {
-    for (const slot of entry.periods) {
-      if (slot.class === targetClass && slot.subject === targetSubject) {
-        slots.push({ date: entry.date, period: slot.period, weekday_jp: entry.weekday_jp });
-      }
-    }
-  }
-  slots.sort((a, b) => a.date.localeCompare(b.date) || a.period - b.period);
-  return slots;
-}
 
 function extractGradeSubjectCombos(
   effectiveEntries: TimetableEntry[],
@@ -82,141 +68,7 @@ function extractGradeSubjectCombos(
 // ─── v104 Phase B: クラス×教科の進捗を計算する純関数 ───────────────
 // PlanTableのロジック（plannedRows + classRowSlotMap + 内容解決）を再利用可能に抽出
 
-export type ClassPlanRowStatus = "past" | "today" | "next" | "future" | "overflow" | "none";
 
-export interface ClassPlanRow {
-  n: number;                  // 1-based 計画行
-  unitName: string;
-  unitColorIdx: number;
-  content: string;            // 実効内容（lesson上書き → 単元マスター → 空）
-  unitPeriod: number;
-  slot?: { date: string; period: number; weekday_jp: string };
-  status: ClassPlanRowStatus;
-  delayed: boolean;
-  advanced: boolean;
-}
-
-export interface ClassPlanProgress {
-  rows: ClassPlanRow[];
-  totalSlots: number;
-  completedCount: number;
-  currentRow?: ClassPlanRow;  // 直近完了（過去の最後）
-  todayRows: ClassPlanRow[];
-  nextRow?: ClassPlanRow;     // 今日 or 次回の最初
-  hasOverflow: boolean;
-}
-
-export function computeClassPlanProgress(
-  plan: GradeSubjectPlan,
-  cls: string,
-  effectiveEntries: TimetableEntry[],
-  asOf: string,
-): ClassPlanProgress {
-  const slots = computeClassLessonSlots(effectiveEntries, cls, plan.subject);
-
-  // 計画レイアウト（単元順 × plannedPeriods）
-  const plannedRows: Array<{ unitId: string; unitPeriod: number }> = [];
-  for (const unit of plan.units) {
-    const periods = Math.max(0, unit.plannedPeriods || 0);
-    for (let i = 0; i < periods; i++) plannedRows.push({ unitId: unit.id, unitPeriod: i + 1 });
-  }
-  const unitIndexMap = new Map<string, number>();
-  plan.units.forEach((u, i) => unitIndexMap.set(u.id, i));
-
-  const maxSlots = Math.max(plan.lessons.length, slots.length, plannedRows.length, 0);
-
-  // 行→スロットindex（delayed=2スロット消費 / advanced=前行と同日）
-  const rowSlot = new Map<number, number>();
-  const overflowSet = new Set<number>();
-  {
-    let slotIdx = 0;
-    let lastSlotIdx = -1;
-    for (let row = 1; row <= maxSlots; row++) {
-      const ov = plan.lessons[row - 1]?.classOverrides?.[cls];
-      const delayed = ov?.delayed ?? false;
-      const advanced = ov?.advanced ?? false;
-      if (advanced && !delayed && lastSlotIdx >= 0) {
-        rowSlot.set(row, lastSlotIdx);
-        continue;
-      }
-      if (delayed) slotIdx += 1;
-      if (slotIdx < slots.length) {
-        rowSlot.set(row, slotIdx);
-        lastSlotIdx = slotIdx;
-      } else if (slots.length > 0) {
-        overflowSet.add(row);
-      }
-      slotIdx += 1;
-    }
-  }
-
-  const unitCounts = new Map<string, number>();
-  const rows: ClassPlanRow[] = [];
-  let completedCount = 0;
-  const todayRows: ClassPlanRow[] = [];
-  let nextRow: ClassPlanRow | undefined;
-  let currentRow: ClassPlanRow | undefined;
-
-  for (let i = 0; i < maxSlots; i++) {
-    const n = i + 1;
-    const entry = plan.lessons[i] ?? null;
-    const plannedSlot = plannedRows[i] ?? null;
-    const overrideUnitId = entry?.unitId ?? "";
-    const effectiveUnitId = overrideUnitId || (plannedSlot?.unitId ?? "");
-    const unit = effectiveUnitId ? (plan.units.find(u => u.id === effectiveUnitId) ?? null) : null;
-    const unitColorIdx = unit ? (unitIndexMap.get(unit.id) ?? 0) : 0;
-
-    let unitPeriod = 0;
-    if (effectiveUnitId) {
-      const c = (unitCounts.get(effectiveUnitId) ?? 0) + 1;
-      unitCounts.set(effectiveUnitId, c);
-      unitPeriod = c;
-    }
-    let content = entry?.content ?? "";
-    if (!content && unit && unitPeriod > 0) {
-      content = unit.lessons?.find(l => l.period === unitPeriod)?.content ?? "";
-    }
-
-    const ov = entry?.classOverrides?.[cls];
-    const delayed = !!ov?.delayed;
-    const advanced = !!ov?.advanced && !delayed;
-    if (ov?.content) content = ov.content;
-
-    const sIdx = rowSlot.get(n);
-    const slot = sIdx !== undefined ? slots[sIdx] : undefined;
-    const isOverflow = overflowSet.has(n);
-
-    let status: ClassPlanRowStatus = "none";
-    if (slot) {
-      if (slot.date < asOf) status = "past";
-      else if (slot.date === asOf) status = "today";
-      else status = "future";
-    } else if (isOverflow) {
-      status = "overflow";
-    }
-
-    const r: ClassPlanRow = {
-      n, unitName: unit?.name ?? "", unitColorIdx, content, unitPeriod,
-      slot, status, delayed, advanced,
-    };
-    rows.push(r);
-
-    if (status === "past") { completedCount++; currentRow = r; }
-    else if (status === "today") { todayRows.push(r); }
-  }
-  // 次回 = 今日の最初 → なければ最初のfuture
-  nextRow = todayRows[0] ?? rows.find(r => r.status === "future");
-
-  return {
-    rows,
-    totalSlots: slots.length,
-    completedCount,
-    currentRow,
-    todayRows,
-    nextRow,
-    hasOverflow: overflowSet.size > 0,
-  };
-}
 
 // ─── 単元カラーパレット ───────────────────────────────────────
 const UNIT_COLORS = [
@@ -1055,33 +907,7 @@ function PlanTable({ plan, classes, effectiveEntries, onUpdateLessons, onUpdateU
     const overflow2: Record<string, Set<number>> = {};
     for (const cls of classes) {
       const slots = classSlots[cls] ?? [];
-      const map = new Map<number, number>();
-      const overflow = new Set<number>();
-      let slotIdx = 0;
-      let lastSlotIdx = -1;
-      for (let row = 1; row <= maxSlots; row++) {
-        const ov = plan.lessons[row - 1]?.classOverrides?.[cls];
-        const delayed = ov?.delayed ?? false;
-        const advanced = ov?.advanced ?? false;
-
-        // advanced: 前の行と同じ実施日（スロットを消費しない）
-        if (advanced && !delayed && lastSlotIdx >= 0) {
-          map.set(row, lastSlotIdx);
-          continue;
-        }
-        if (delayed) {
-          // 「進まなかった日」を1スロット消費 → 完了は次のスロット
-          slotIdx += 1;
-        }
-        if (slotIdx < slots.length) {
-          map.set(row, slotIdx);
-          lastSlotIdx = slotIdx;
-        } else if (slots.length > 0) {
-          // 繰越の結果、読み込み済み時間割の範囲を超過
-          overflow.add(row);
-        }
-        slotIdx += 1;
-      }
+      const { rowSlot: map, overflow } = mapPlanRowsToSlots(plan.lessons, cls, maxSlots, slots.length);
       map2[cls] = map;
       overflow2[cls] = overflow;
     }
@@ -1565,7 +1391,7 @@ function HomeroomClassView({ combos, effectiveEntries, planMap, hiddenSubjectSet
 
 export function TeachingPlanView() {
   const {
-    effectiveEntries,
+    statsEntries: effectiveEntries,
     teachingPlans,
     upsertTeachingPlan,
     removeTeachingPlan,

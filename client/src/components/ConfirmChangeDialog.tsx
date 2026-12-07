@@ -28,10 +28,12 @@ export interface ChangePreviewItem {
   fromDate?: string;
   fromPeriod?: number;
   fromClass?: string | null;
+  fromSubject?: string | null;
   fromReason?: string;
   toDate?: string;
   toPeriod?: number;
   toClass?: string | null;
+  toSubject?: string | null;
   toReason?: string;
 }
 
@@ -42,7 +44,7 @@ interface Props {
   onCancel: () => void;
 }
 
-function ClassBadge({ cls, reason }: { cls: string | null; reason?: string }) {
+function ClassBadge({ cls, subject, reason }: { cls: string | null; subject?: string | null; reason?: string }) {
   const { gradeColors } = useGradeColors();
   const { t } = useLanguage();
   const color = getClassColor(cls, gradeColors);
@@ -50,7 +52,7 @@ function ClassBadge({ cls, reason }: { cls: string | null; reason?: string }) {
   if (!cls) {
     return (
       <span className="inline-flex items-center px-2 py-0.5 rounded text-xs bg-muted text-muted-foreground border border-border">
-        {t("confirmChange.empty")}{reason ? ` (${reason})` : ""}
+        {subject || t("confirmChange.empty")}{reason ? ` (${reason})` : ""}
       </span>
     );
   }
@@ -60,7 +62,7 @@ function ClassBadge({ cls, reason }: { cls: string | null; reason?: string }) {
       className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium border"
       style={{ backgroundColor: color.bg, borderColor: color.border, color: color.text }}
     >
-      {cls}{reason ? ` (${reason})` : ""}
+      {cls}{subject ? ` / ${subject}` : ""}{reason ? ` (${reason})` : ""}
     </span>
   );
 }
@@ -149,7 +151,7 @@ export function ConfirmChangeDialog({ open, preview, onConfirm, onCancel }: Prop
                   {/* From */}
                   <div className="flex flex-col gap-1">
                     <PeriodLabel date={item.fromDate} period={item.fromPeriod} />
-                    <ClassBadge cls={item.fromClass ?? null} reason={item.fromReason} />
+                    <ClassBadge cls={item.fromClass ?? null} subject={item.fromSubject} reason={item.fromReason} />
                   </div>
 
                   {/* Arrow */}
@@ -158,7 +160,7 @@ export function ConfirmChangeDialog({ open, preview, onConfirm, onCancel }: Prop
                   {/* To */}
                   <div className="flex flex-col gap-1">
                     <PeriodLabel date={item.toDate} period={item.toPeriod} />
-                    <ClassBadge cls={item.toClass ?? null} reason={item.toReason} />
+                    <ClassBadge cls={item.toClass ?? null} subject={item.toSubject} reason={item.toReason} />
                   </div>
                 </div>
               </div>

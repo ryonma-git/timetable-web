@@ -10,7 +10,6 @@ import { getClassColor } from "@/lib/gradeColors";
 import {
   formatDate,
   formatDateJP,
-  getWeekDates,
   getMondayOfWeek,
   TimetableEntry,
   todayISO,
@@ -30,6 +29,8 @@ import { Printer, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useLanguage } from "@/contexts/LanguageContext";
 import type { TranslationKey } from "@/contexts/LanguageContext";
+import { exportLessonLabel, exportWeekDates, exportWeekEndLabel, initialExportWeek } from "@/lib/exportDisplay";
+import { toast } from "sonner";
 
 function wfp(t: (k: TranslationKey) => string, key: TranslationKey, vars: Record<string, string | number>): string {
   let s = t(key);
@@ -76,6 +77,7 @@ function getMonthLabelEn(monday: Date): string {
 export function PrintPreviewDialog({ open, onClose }: Props) {
   const {
     effectiveEntries,
+    statsEntries,
     semester,
     classList,
     currentWeekMonday,
@@ -100,13 +102,13 @@ export function PrintPreviewDialog({ open, onClose }: Props) {
   // ── Derive semester date range ───────────────────────────────
   // Support both single-semester (currentFile.semester) and multi-semester
   const semesterMeta = useMemo(() => {
-    if (semester) return semester;
-    // Fallback: derive from effective entries
+    // Use the actual document entries, as the PDF/Excel exporters do. Legacy
+    // files may have a semester range that is narrower than their saved lessons.
     if (effectiveEntries.length > 0) {
       const dates = effectiveEntries.map(e => e.date).sort();
       return { startDate: dates[0], endDate: dates[dates.length - 1] };
     }
-    return null;
+    return semester;
   }, [semester, effectiveEntries]);
 
   // ── All weeks in semester ────────────────────────────────────
@@ -117,14 +119,14 @@ export function PrintPreviewDialog({ open, onClose }: Props) {
     const end = isoToDate(semesterMeta.endDate);
     for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 7)) {
       const mondayStr = formatDate(d);
-      const fri = addDays(d, 4);
+      const endLabel = exportWeekEndLabel(exportWeekDates(mondayStr, effectiveEntries), language);
       const label = language === "ja"
-        ? `${d.getFullYear()}年 ${d.getMonth() + 1}/${d.getDate()}（月）〜 ${fri.getMonth() + 1}/${fri.getDate()}（金）`
-        : `${d.getMonth() + 1}/${d.getDate()} (Mon) – ${fri.getMonth() + 1}/${fri.getDate()} (Fri)`;
+        ? `${d.getFullYear()}年 ${d.getMonth() + 1}/${d.getDate()}（月）〜 ${endLabel}`
+        : `${d.getMonth() + 1}/${d.getDate()} (Mon) – ${endLabel}`;
       weeks.push({ value: mondayStr, label });
     }
     return weeks;
-  }, [semesterMeta]);
+  }, [semesterMeta, effectiveEntries, language]);
 
   // ── All months in semester ───────────────────────────────────
   const allMonths = useMemo(() => {
@@ -139,7 +141,7 @@ export function PrintPreviewDialog({ open, onClose }: Props) {
       }
     }
     return months;
-  }, [allWeeks]);
+  }, [allWeeks, language]);
 
   // ── Initialize defaults when dialog opens ───────────────────
   useEffect(() => {
@@ -147,8 +149,7 @@ export function PrintPreviewDialog({ open, onClose }: Props) {
     const currentMonday = formatDate(currentWeekMonday);
     // Find closest week in allWeeks
     if (allWeeks.length > 0) {
-      const found = allWeeks.find(w => w.value === currentMonday);
-      setSelectedWeekMonday(found ? currentMonday : allWeeks[0].value);
+      setSelectedWeekMonday(initialExportWeek(allWeeks.map(w => w.value), currentMonday));
     }
     if (allMonths.length > 0) {
       const currentKey = `${currentWeekMonday.getFullYear()}-${String(currentWeekMonday.getMonth() + 1).padStart(2, "0")}`;
@@ -181,13 +182,13 @@ export function PrintPreviewDialog({ open, onClose }: Props) {
       case "from_today_n": {
         const todayMonday = formatDate(getMondayOfWeek(new Date()));
         const idx = allWeeks.findIndex(w => w.value >= todayMonday);
-        const start = idx >= 0 ? idx : 0;
+        const start = idx >= 0 ? idx : allWeeks.length;
         return allWeeks.slice(start, start + fromTodayN).map(w => w.value);
       }
       case "from_today_all": {
         const todayMonday = formatDate(getMondayOfWeek(new Date()));
         const idx = allWeeks.findIndex(w => w.value >= todayMonday);
-        const start = idx >= 0 ? idx : 0;
+        const start = idx >= 0 ? idx : allWeeks.length;
         return allWeeks.slice(start).map(w => w.value);
       }
     }
@@ -199,12 +200,9 @@ export function PrintPreviewDialog({ open, onClose }: Props) {
 
   const entryByDate = useMemo(() => {
     const m = new Map<string, TimetableEntry>();
-    effectiveEntries.forEach(e => m.set(e.date, e));
+    statsEntries.forEach(e => m.set(e.date, e));
     return m;
-  }, [effectiveEntries]);
-
-  const showSaturday = semester?.hasSaturday ?? false;
-  const showSunday = semester?.hasSunday ?? false;
+  }, [statsEntries]);
 
   const today = todayISO();
 
@@ -227,13 +225,16 @@ export function PrintPreviewDialog({ open, onClose }: Props) {
 
     const isLandscape = orientation === "landscape";
     const printWindow = window.open("", "_blank", "width=1000,height=700");
-    if (!printWindow) return;
+    if (!printWindow) {
+      toast.error(language === "ja" ? "印刷ウィンドウを開けませんでした。ポップアップを許可してください。" : "Allow pop-ups to open the print window.");
+      return;
+    }
 
     printWindow.document.write(`<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8" />
-<title>${currentFile?.meta.title ?? t("print.titleFallback")} ${t("print.printBtn")}</title>
+<title></title>
 <style>
 @page { size: A4 ${isLandscape ? "landscape" : "portrait"}; margin: 10mm; }
 * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -259,6 +260,8 @@ th { background: #f0f0f0; font-weight: bold; text-align: center; font-size: 9px;
 ${printContent.innerHTML}
 </body>
 </html>`);
+    // Never interpolate imported/user text into HTML, including the <title>.
+    printWindow.document.title = `${currentFile?.meta.title ?? t("print.titleFallback")} ${t("print.printBtn")}`;
     printWindow.document.close();
     printWindow.focus();
     setTimeout(() => {
@@ -275,13 +278,13 @@ ${printContent.innerHTML}
       return w?.label ?? weeksToPrint[0];
     }
     const first = isoToDate(weeksToPrint[0]);
-    const lastMonday = isoToDate(weeksToPrint[weeksToPrint.length - 1]);
-    const lastFri = addDays(lastMonday, 4);
+    const lastDates = exportWeekDates(weeksToPrint[weeksToPrint.length - 1], effectiveEntries);
+    const lastFri = isoToDate(lastDates[lastDates.length - 1]);
     if (language === "ja") {
       return `${first.getFullYear()}年 ${first.getMonth() + 1}/${first.getDate()} 〜 ${lastFri.getMonth() + 1}/${lastFri.getDate()}（${weeksToPrint.length}週）`;
     }
     return `${first.getMonth() + 1}/${first.getDate()} – ${lastFri.getMonth() + 1}/${lastFri.getDate()} (${weeksToPrint.length} wk)`;
-  }, [weeksToPrint, allWeeks]);
+  }, [weeksToPrint, allWeeks, effectiveEntries, language, t]);
 
   // ── Render ───────────────────────────────────────────────────
   return (
@@ -462,11 +465,11 @@ ${printContent.innerHTML}
               ) : (
                 weeksToPrint.map((mondayStr, wIdx) => {
                   const monday = isoToDate(mondayStr);
-                  const fri = addDays(monday, 4);
-                  const weekDates = getWeekDates(monday, { includeSaturday: showSaturday, includeSunday: showSunday });
+                  const weekDates = exportWeekDates(mondayStr, effectiveEntries);
+                  const endLabel = exportWeekEndLabel(weekDates, language);
                   const weekLabel = language === "ja"
-                    ? `${monday.getFullYear()}年 ${monday.getMonth() + 1}月${monday.getDate()}日（月）〜 ${fri.getMonth() + 1}月${fri.getDate()}日（金）`
-                    : `${monday.getMonth() + 1}/${monday.getDate()} (Mon) – ${fri.getMonth() + 1}/${fri.getDate()} (Fri) ${monday.getFullYear()}`;
+                    ? `${monday.getFullYear()}年 ${monday.getMonth() + 1}月${monday.getDate()}日（月）〜 ${endLabel}`
+                    : `${monday.getMonth() + 1}/${monday.getDate()} (Mon) – ${endLabel} ${monday.getFullYear()}`;
 
                   return (
                     <div key={mondayStr} className={cn("week-block", wIdx < weeksToPrint.length - 1 && "mb-8")}>
@@ -534,6 +537,7 @@ ${printContent.innerHTML}
 
                                   const isFiltered = filterClass !== "__all__" && slot.class !== filterClass;
                                   const displayClass = isFiltered ? null : slot.class;
+                                  const displayLabel = isFiltered ? "" : exportLessonLabel(slot);
                                   const displayReason = isFiltered ? null : slot.reason;
 
                                   const colors = displayClass ? getClassColor(displayClass, gradeColors) : null;
@@ -549,13 +553,13 @@ ${printContent.innerHTML}
                                         minHeight: "24px",
                                       }}
                                     >
-                                      {displayClass ? (
+                                      {displayLabel || (showReason && displayReason) ? (
                                         <div>
                                           <div
-                                            className="cell-class text-[10px] font-bold leading-tight"
-                                            style={{ color: colors?.text ?? "#333" }}
+                                            className="cell-class text-[10px] font-bold leading-tight whitespace-pre-line"
+                                            style={{ color: colors?.text ?? "#333", whiteSpace: "pre-line" }}
                                           >
-                                            {displayClass}
+                                            {displayLabel}
                                           </div>
                                           {showReason && displayReason && (
                                             <div className="cell-reason text-[8px] text-gray-500 mt-0.5">

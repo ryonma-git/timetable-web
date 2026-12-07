@@ -1,113 +1,112 @@
-// Google Drive「サーバー経由ログイン」のクライアント側。
-// 従来の GIS ポップアップ再ログインを、可能な場合は使わずに済ませる。
-//
-// サーバー(server/driveAuth.ts)が GOOGLE_CLIENT_SECRET を持ち、リフレッシュトークンを
-// 保持している場合のみ機能する。未設定の環境（Vercel等）では常に「使えない」を返し、
-// 既存の googleDrive.ts のGISフローがそのままフォールバックとして動く。
+// Driveのサーバー認証は時間割同期と同じ接続先・端末認証を使う。
+import { bootstrapToken, getSyncConfig, setSyncConfig, type SyncConfig } from "./timetableSync";
 
-const K_LINKED = "drive.server.linked"; // 直近の /status で linked=true だったか（軽いキャッシュ）
-
-function authHeaders(): Record<string, string> {
-  const token = localStorage.getItem("sync.token") || "";
+function authHeaders(config = getSyncConfig()): Record<string, string> {
+  const { token } = config;
   return token ? { "x-sync-token": token } : {};
 }
 
-/**
- * 同期トークンが未設定なら、このMac＝サーバー同居のときだけ自動取得して保存する。
- * ★「スマホ連動」設定を開いて『このMacから』を押す、という操作自体をユーザーに
- * させないための自動化（この手順を人力でやらせるのは難しいという指摘への対応）。
- * サーバー同居でない（=リモート/スマホ）場合は何もしない（そこは別端末のトークン入力が必要）。
- */
-async function ensureAuthToken(): Promise<void> {
-  if (localStorage.getItem("sync.token")) return;
+async function request(path: string, init: RequestInit = {}, config = getSyncConfig()): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const { bootstrapToken } = await import("./timetableSync");
-    await bootstrapToken(); // ローカル以外からは 403 で失敗するだけ（無害）
-  } catch {
-    /* ignore */
+    const response = await fetch(`${config.serverUrl}/api/drive/${path}`, {
+      ...init, cache: "no-store", signal: controller.signal,
+    });
+    if (getSyncConfig().serverUrl !== config.serverUrl) throw new Error("接続先が変更されました。新しい接続先で再試行してください。");
+    return response;
+  } finally {
+    clearTimeout(timeout);
   }
+}
+
+async function ensureAuthToken(): Promise<SyncConfig> {
+  const config = getSyncConfig();
+  if (config.token) return config;
+  const token = await bootstrapToken(config); // サーバーが許可するローカル接続でのみ取得できる
+  const current = getSyncConfig();
+  if (current.serverUrl !== config.serverUrl || current.token !== config.token) {
+    throw new Error("接続設定が変更されました。新しい設定で再試行してください。");
+  }
+  if (token) setSyncConfig({ token });
+  return { ...config, token: token ?? "" };
 }
 
 export interface DriveServerStatus {
   configured: boolean;
   linked: boolean;
+  linkedAt?: string | null;
+  /** 未設定と通信失敗を区別する。linkedは認証情報の存在であり有効性の保証ではない。 */
+  error?: string;
 }
 
-/** サーバーがOAuth連携済みかを確認する。到達できなければ configured:false 相当を返す。 */
 export async function fetchDriveServerStatus(): Promise<DriveServerStatus> {
   try {
-    const res = await fetch("/api/drive/status", { cache: "no-store" });
-    if (!res.ok) return { configured: false, linked: false };
-    const s = (await res.json()) as DriveServerStatus;
-    localStorage.setItem(K_LINKED, s.linked ? "1" : "0");
-    return s;
-  } catch {
-    return { configured: false, linked: false };
+    const config = await ensureAuthToken();
+    const res = await request("status", { headers: authHeaders(config) }, config);
+    if (res.status === 404) return { configured: false, linked: false };
+    if (res.status === 401) throw new Error("サーバーには届きました。Google連携の確認には端末共有の接続許可が必要です。");
+    if (!res.ok) throw new Error(`Google連携の状態を確認できません (HTTP ${res.status})`);
+    const status = await res.json() as DriveServerStatus;
+    if (typeof status.configured !== "boolean" || typeof status.linked !== "boolean") {
+      throw new Error("接続先からGoogle連携の状態を確認できませんでした。接続先を確認してください。");
+    }
+    return status;
+  } catch (error) {
+    return {
+      configured: false, linked: false,
+      error: error instanceof Error && error.name !== "AbortError" && error.name !== "TypeError"
+        ? error.message : "Google連携サーバーに届きません。端末共有の接続先とネットワークを確認し、再試行してください。",
+    };
   }
 }
 
-/**
- * 連携用の同意画面URLを取得し、既に開いてあるタブへ遷移させる。
- *
- * ★重要: window.open は「ユーザー操作のクリックハンドラ内で同期的に」呼ぶ必要があり、
- * かつ noopener を付けると返り値の Window が操作不能（null 相当）になることがある
- * （tab.location への書き込みが効かず、空タブのまま残る不具合の原因だった）。
- * そのため window.open はこの関数の外＝onClick の最上位で同期的に呼び、
- * ここでは既に開いた Window への書き込みだけを行う。
- */
-export async function startDriveServerLink(
-  tab: Window | null
-): Promise<{ ok: boolean; error?: string }> {
+/** タブはSafari対策としてクリックハンドラから同期的に開いて渡す。 */
+export async function startDriveServerLink(tab: Window | null): Promise<{ ok: boolean; error?: string }> {
   try {
-    await ensureAuthToken(); // 未設定ならこの場で自動取得（サーバー同居時のみ）
-    const res = await fetch("/api/drive/auth-url", { headers: authHeaders(), cache: "no-store" });
+    const config = await ensureAuthToken();
+    const res = await request("auth-url", { headers: authHeaders(config) }, config);
     if (!res.ok) {
-      tab?.close();
-      const hint = res.status === 401 ? "。スマホ連動のトークンを確認してください" : "";
-      return { ok: false, error: `auth-url取得に失敗 (HTTP ${res.status})${hint}` };
+      throw new Error(res.status === 401
+        ? "サーバーには届きました。端末共有の接続許可を確認してください。"
+        : `Google連携を開始できません (HTTP ${res.status})。サーバー設定を確認してください。`);
     }
-    const { url } = (await res.json()) as { url: string };
-    if (tab && !tab.closed) {
-      tab.location.href = url;
-    } else {
-      // ポップアップブロックでタブが取れなかった場合は同一タブで遷移する
-      window.location.href = url;
+    const { url } = await res.json() as { url: string };
+    const target = new URL(url);
+    if (target.protocol !== "https:" || target.hostname !== "accounts.google.com") {
+      throw new Error("Googleの認証先を確認できませんでした。");
     }
+    if (tab && !tab.closed) tab.location.href = target.href;
+    else window.location.href = target.href;
     return { ok: true };
-  } catch (e) {
+  } catch (error) {
     tab?.close();
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, error: error instanceof Error ? error.message : "Google連携を開始できませんでした。" };
   }
 }
 
-/**
- * サーバー保持のリフレッシュトークンから、有効な access_token を取得する。
- * 使えない場合（未連携・未設定・サーバー到達不可）は null を返し、
- * 呼び出し側は従来のGISポップアップにフォールバックする。
- */
+/** 過去の未連携キャッシュで再接続を抑止せず、毎回現在の接続先を確認する。 */
 export async function getServerManagedToken(): Promise<{ token: string; expiresAt: number } | null> {
-  // 一度も連携していないことが分かっている場合はネットワークを叩かない
-  if (localStorage.getItem(K_LINKED) === "0") return null;
   try {
-    const res = await fetch("/api/drive/token", { headers: authHeaders(), cache: "no-store" });
-    if (res.status === 404) {
-      localStorage.setItem(K_LINKED, "0");
-      return null;
-    }
+    const config = await ensureAuthToken();
+    if (!config.token) return null;
+    const res = await request("token", { headers: authHeaders(config) }, config);
     if (!res.ok) return null;
-    const { access_token, expires_in } = (await res.json()) as { access_token: string; expires_in: number };
-    localStorage.setItem(K_LINKED, "1");
-    return { token: access_token, expiresAt: Date.now() + Math.max(expires_in - 300, 60) * 1000 };
+    const { access_token, expires_in } = await res.json() as { access_token?: unknown; expires_in?: unknown };
+    if (getSyncConfig().token !== config.token || getSyncConfig().serverUrl !== config.serverUrl) return null;
+    if (typeof access_token !== "string" || !access_token || typeof expires_in !== "number" || !Number.isFinite(expires_in) || expires_in <= 0) return null;
+    const validSeconds = Math.max(expires_in - Math.min(300, expires_in / 10), 1);
+    return { token: access_token, expiresAt: Date.now() + validSeconds * 1000 };
   } catch {
-    return null; // サーバー未起動・オフライン等。GISへフォールバック
+    return null; // 呼び出し元で明示的な再接続へ案内する
   }
 }
 
 export async function unlinkDriveServer(): Promise<void> {
-  try {
-    await fetch("/api/drive/unlink", { method: "POST", headers: authHeaders() });
-  } catch {
-    /* ignore */
+  const res = await request("unlink", { method: "POST", headers: authHeaders() });
+  if (!res.ok) {
+    throw new Error(res.status === 401
+      ? "解除できませんでした。端末共有の接続許可を確認してください。"
+      : `Google連携を解除できませんでした (HTTP ${res.status})。再試行してください。`);
   }
-  localStorage.setItem(K_LINKED, "0");
 }

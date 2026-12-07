@@ -14,7 +14,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getSyncStore } from "./syncStore";
+import { getSyncStore, type SyncStore } from "./syncStore.js";
+import { validateSnapshotPayload } from "../shared/syncPayload.js";
 
 function dataDir(): string {
   let dir = process.cwd();
@@ -28,7 +29,7 @@ function dataDir(): string {
 }
 
 let _token: string | null = null;
-function syncToken(): string {
+export function getSyncToken(): string {
   if (_token) return _token;
   if (process.env.SYNC_TOKEN) {
     _token = process.env.SYNC_TOKEN;
@@ -44,9 +45,7 @@ function syncToken(): string {
     /* generate below */
   }
   _token = crypto.randomBytes(24).toString("base64url");
-  fs.writeFileSync(tf, _token, "utf-8");
-  // eslint-disable-next-line no-console
-  console.log(`[sync] 同期トークンを生成しました（.sync-data/token.txt）: ${_token}`);
+  fs.writeFileSync(tf, _token, { encoding: "utf-8", mode: 0o600 });
   return _token;
 }
 
@@ -70,12 +69,34 @@ function timingSafeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ba, bb);
 }
 
+export function isSyncTokenAuthorized(token: string | null): boolean {
+  return !!token && timingSafeEqual(token, getSyncToken());
+}
+
+/** Automatic bootstrap is a development-only opt-in, never a production endpoint. */
+export function isLocalBootstrapRequest(ip: string | undefined, headers: Record<string, string | string[] | undefined>): boolean {
+  if (process.env.NODE_ENV !== "development" || process.env.SYNC_ALLOW_LOCAL_BOOTSTRAP !== "1" || process.env.PUBLIC_HOST) return false;
+  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(ip ?? "")) return false;
+  if (Object.keys(headers).some(key => /^(forwarded|x-forwarded-|x-real-ip|via)/i.test(key))) return false;
+  const host = headers.host;
+  if (typeof host !== "string") return false;
+  try { return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(`http://${host}`).hostname); }
+  catch { return false; }
+}
+
 export async function handleSync(req: SyncRequest): Promise<SyncResponse> {
+  try { return await handleSyncRequest(req); }
+  catch (error) {
+    return { status: 503, json: { error: error instanceof Error && error.message === "sync_storage_busy" ? "storage_busy" : "storage_unavailable" } };
+  }
+}
+
+async function handleSyncRequest(req: SyncRequest): Promise<SyncResponse> {
   const p = req.pathname.replace(/\/+$/, "") || "/";
-  const store = getSyncStore();
 
   // --- 認証不要 ---
   if (req.method === "GET" && p.endsWith("/health")) {
+    const store = getSyncStore();
     const cur = await store.get();
     return {
       status: 200,
@@ -85,14 +106,23 @@ export async function handleSync(req: SyncRequest): Promise<SyncResponse> {
   // Mac（同一マシン）だけがトークンを自動取得できる。スマホは手入力。
   if (req.method === "GET" && p.endsWith("/bootstrap-token")) {
     if (!req.isLocal) return { status: 403, json: { error: "local_only" } };
-    return { status: 200, json: { token: syncToken() } };
+    if (process.env.NODE_ENV !== "development" || process.env.SYNC_ALLOW_LOCAL_BOOTSTRAP !== "1" || process.env.PUBLIC_HOST) {
+      return { status: 403, json: { error: "bootstrap_disabled" } };
+    }
+    return { status: 200, json: { token: getSyncToken() } };
   }
 
   // --- ここから要認証 ---
-  if (!req.token || !timingSafeEqual(req.token, syncToken())) {
+  if (!isSyncTokenAuthorized(req.token)) {
     return { status: 401, json: { error: "unauthorized" } };
   }
 
+  return handleSnapshot(req, getSyncStore());
+}
+
+/** Shared validation and optimistic writes. The caller selects an authorized store. */
+export async function handleSnapshot(req: Pick<SyncRequest, "method" | "pathname" | "body">, store: SyncStore): Promise<SyncResponse> {
+  const p = req.pathname.replace(/\/+$/, "");
   if (req.method === "GET" && p.endsWith("/snapshot")) {
     const cur = await store.get();
     if (!cur) return { status: 204, json: null };
@@ -118,6 +148,12 @@ export async function handleSync(req: SyncRequest): Promise<SyncResponse> {
     if (!body || body.payload === undefined || !body.updatedAt) {
       return { status: 400, json: { error: "payload_and_updatedAt_required" } };
     }
+    if (!Number.isSafeInteger(body.baseVersion) || (body.baseVersion as number) < 0 ||
+        typeof body.updatedAt !== "string" || !Number.isFinite(Date.parse(body.updatedAt))) {
+      return { status: 400, json: { error: "valid_baseVersion_and_updatedAt_required" } };
+    }
+    const valid = validateSnapshotPayload(body.payload);
+    if (!valid.ok) return { status: 400, json: { error: "invalid_snapshot", reason: valid.reason } };
     const r = await store.put({
       payload: body.payload,
       updatedAt: body.updatedAt,

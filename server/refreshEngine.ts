@@ -8,6 +8,7 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import fs from "node:fs";
+import { isSyncTokenAuthorized } from "./syncApi";
 
 // リポジトリのルート（scripts/ と client/ がある場所）を探す。
 function findRepoRoot(): string {
@@ -83,16 +84,24 @@ export type RefreshAction = "sources" | "run" | "health";
 /** フレームワーク非依存のコアハンドラ。{status, json} を返す。 */
 export async function handleRefresh(action: RefreshAction): Promise<{ status: number; json: unknown }> {
   if (!engineAvailable()) {
-    return { status: 503, json: { ok: false, error: "engine_unavailable", scriptExpected: SCRIPT } };
+    return { status: 503, json: { ok: false, error: "engine_unavailable" } };
   }
   try {
-    if (action === "health") return { status: 200, json: { ok: true, root: REPO_ROOT } };
+    if (action === "health") return { status: 200, json: { ok: true } };
     if (action === "sources") return { status: 200, json: await getUiState() };
     if (action === "run") return { status: 200, json: await runCheck() };
     return { status: 404, json: { ok: false, error: "unknown_action" } };
   } catch (e) {
-    return { status: 500, json: { ok: false, error: String((e as Error).message || e) } };
+    return { status: 500, json: { ok: false, error: "refresh_failed" } };
   }
+}
+
+export async function handleRefreshRequest(req: { action: RefreshAction; method: string; token: string | null }) {
+  if (!isSyncTokenAuthorized(req.token)) return { status: 401, json: { ok: false, error: "unauthorized" } };
+  if (req.method !== (req.action === "run" ? "POST" : "GET")) {
+    return { status: 405, json: { ok: false, error: "method_not_allowed" } };
+  }
+  return handleRefresh(req.action);
 }
 
 export function actionFromPath(urlPath: string): RefreshAction | null {

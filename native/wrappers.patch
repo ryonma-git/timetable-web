@@ -1,0 +1,178 @@
+--- a/TimetableiOS/Sources/AppDelegate.swift
++++ b/TimetableiOS/Sources/AppDelegate.swift
+@@ -12,7 +12,7 @@
+ import UIKit
+ import WebKit
+ 
+-let APP_URL = URL(string: "https://ryonma-git.github.io/timetable-web/")!
++var APP_URL: URL { TimetableSite.current.url }
+ 
+ @main
+ final class AppDelegate: UIResponder, UIApplicationDelegate {
+@@ -40,7 +40,7 @@
+         // Webアプリは常にライト基調。OSがダークモードでも白で統一する
+         window.overrideUserInterfaceStyle = .light
+         window.backgroundColor = .white
+-        window.rootViewController = WebViewController()
++        window.rootViewController = UINavigationController(rootViewController: WebViewController())
+         window.makeKeyAndVisible()
+         self.window = window
+     }
+@@ -53,6 +53,8 @@
+ 
+     override func loadView() {
+         let config = WKWebViewConfiguration()
++        config.userContentController.addScriptMessageHandler(TimetableAppleBridge(appURL: { APP_URL }),
++            contentWorld: .page, name: "timetableAppleAI")
+         config.websiteDataStore = .default()            // localStorage/IndexedDBを永続化
+         config.allowsInlineMediaPlayback = true
+         config.defaultWebpagePreferences.allowsContentJavaScript = true
+@@ -77,8 +79,27 @@
+ 
+     override func viewDidLoad() {
+         super.viewDidLoad()
++        navigationItem.title = "時間割管理"
++        updateSiteMenu()
+         refreshControl.addTarget(self, action: #selector(reload), for: .valueChanged)
+         webView.load(URLRequest(url: APP_URL))
++    }
++
++    private func updateSiteMenu() {
++        let actions = TimetableSite.allCases.map { site in
++            UIAction(title: site.title, state: site == .current ? .on : .off) { [weak self] _ in
++                guard let self, site != .current else { return }
++                let alert = UIAlertController(title: site.title + "に切り替えますか？", message: TimetableSite.switchMessage, preferredStyle: .alert)
++                alert.addAction(UIAlertAction(title: "キャンセル", style: .cancel))
++                alert.addAction(UIAlertAction(title: "切り替える", style: .default) { _ in
++                    TimetableSite.current = site
++                    self.updateSiteMenu()
++                    self.webView.load(URLRequest(url: APP_URL))
++                })
++                self.present(alert, animated: true)
++            }
++        }
++        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "接続先", menu: UIMenu(children: actions))
+     }
+ 
+     @objc private func reload() { webView.reload() }
+@@ -95,9 +116,9 @@
+         if let url = navigationAction.request.url,
+            navigationAction.navigationType == .linkActivated,
+            let host = url.host,
+-           !host.contains("ryonma-git.github.io"),
+-           !host.contains("accounts.google.com"),
+-           !host.contains("googleapis.com") {
++           host != APP_URL.host,
++           host != "accounts.google.com",
++           host != "googleapis.com" && !host.hasSuffix(".googleapis.com") {
+             // アプリ外リンクはSafariで開く
+             UIApplication.shared.open(url)
+             decisionHandler(.cancel); return
+@@ -130,6 +151,10 @@
+                  createWebViewWith configuration: WKWebViewConfiguration,
+                  for navigationAction: WKNavigationAction,
+                  windowFeatures: WKWindowFeatures) -> WKWebView? {
++        if let url = navigationAction.request.url, TimetableSite.current.opensInBrowser(url) {
++            UIApplication.shared.open(url)
++            return nil
++        }
+         if navigationAction.targetFrame == nil {
+             webView.load(navigationAction.request)
+         }
+--- a/TimetableMac/main.swift
++++ b/TimetableMac/main.swift
+@@ -8,7 +8,7 @@
+ import AppKit
+ import WebKit
+ 
+-let APP_URL = URL(string: "https://ryonma-git.github.io/timetable-web/")!
++var APP_URL: URL { TimetableSite.current.url }
+ let APP_NAME = "時間割管理"
+ 
+ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+@@ -19,6 +19,10 @@
+ 
+     func applicationDidFinishLaunching(_ notification: Notification) {
+         let config = WKWebViewConfiguration()
++        let aiBridge = TimetableAppleBridge(appURL: { APP_URL })
++        config.userContentController.addScriptMessageHandler(aiBridge,
++            contentWorld: .page, name: "timetableAppleAI")
++        config.userContentController.addScriptMessageHandler(aiBridge, contentWorld: .page, name: "timetableQwenAI")
+         config.websiteDataStore = .default()
+-        config.preferences.isElementFullscreenEnabled = true
++        if #available(macOS 12.3, *) { config.preferences.isElementFullscreenEnabled = true }
+ 
+@@ -61,7 +65,7 @@
+         if let url = navigationAction.request.url,
+            navigationAction.navigationType == .linkActivated,
+            let host = url.host,
+-           !host.contains("ryonma-git.github.io") {
++           host != APP_URL.host {
+             // アプリ外のリンクはブラウザへ（Google認証のポップアップは除く: target=_blank は createWebViewWith 側）
+             NSWorkspace.shared.open(url)
+             decisionHandler(.cancel)
+@@ -93,7 +97,11 @@
+                  for navigationAction: WKNavigationAction,
+                  windowFeatures: WKWindowFeatures) -> WKWebView? {
+         if let url = navigationAction.request.url {
+-            if let host = url.host, host.contains("accounts.google.com") || host.contains("ryonma-git.github.io") {
++            if TimetableSite.current.opensInBrowser(url) {
++                NSWorkspace.shared.open(url)
++                return nil
++            }
++            if let host = url.host, host == "accounts.google.com" || host == APP_URL.host {
+                 // 認証系・自サイトは同じWebView内で開く
+                 webView.load(navigationAction.request)
+             } else {
+@@ -248,6 +256,17 @@
+         addBridgeItem(prefMenu, "教科の管理…", "dialog:subjects", "")
+         addBridgeItem(prefMenu, "祝日・休校日の設定…", "dialog:holidays", "")
+         addBridgeItem(prefMenu, "時程表の設定…", "dialog:periodTimes", "")
++        prefMenu.addItem(.separator())
++        let sites = NSMenuItem(title: "接続先", action: nil, keyEquivalent: "")
++        sites.submenu = NSMenu(title: "接続先")
++        for site in TimetableSite.allCases {
++            let item = NSMenuItem(title: site.title, action: #selector(selectSite(_:)), keyEquivalent: "")
++            item.representedObject = site.rawValue
++            item.state = site == .current ? .on : .off
++            item.target = self
++            sites.submenu?.addItem(item)
++        }
++        prefMenu.addItem(sites)
+         prefItem.submenu = prefMenu
+ 
+         NSApp.mainMenu = mainMenu
+@@ -265,6 +284,19 @@
+         guard let action = sender.representedObject as? String else { return }
+         let js = "window.dispatchEvent(new CustomEvent('app:menu',{detail:'\(action)'}))"
+         webView.evaluateJavaScript(js, completionHandler: nil)
++    }
++
++    @objc func selectSite(_ sender: NSMenuItem) {
++        guard let value = sender.representedObject as? String, let site = TimetableSite(rawValue: value), site != .current else { return }
++        let alert = NSAlert()
++        alert.messageText = site.title + "に切り替えますか？"
++        alert.informativeText = TimetableSite.switchMessage
++        alert.addButton(withTitle: "切り替える")
++        alert.addButton(withTitle: "キャンセル")
++        guard alert.runModal() == .alertFirstButtonReturn else { return }
++        TimetableSite.current = site
++        buildMenu()
++        webView.load(URLRequest(url: APP_URL))
+     }
+ 
+     @objc func reloadPage() { webView.reload() }
+--- a/TimetableMac/build.sh
++++ b/TimetableMac/build.sh
+@@ -6,9 +6,9 @@
+ APP="時間割管理.app"
+ rm -rf "$APP"
+ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+-swiftc -O -o "$APP/Contents/MacOS/TimetableApp" main.swift -framework AppKit -framework WebKit
++swiftc -O -o "$APP/Contents/MacOS/TimetableApp" main.swift TimetableAppleAI.swift TimetableAppleBridge.swift TimetableQwenAI.swift -framework AppKit -framework WebKit
+ cp Info.plist "$APP/Contents/"
+-cp AppIcon.icns "$APP/Contents/Resources/"
++cp AppIcon.icns TimetablePatch.schema.json "$APP/Contents/Resources/"
+ codesign --force --deep -s - "$APP"
+ if rm -rf "/Applications/$APP" 2>/dev/null && cp -R "$APP" /Applications/ 2>/dev/null; then
+   echo "✅ ビルド完了: /Applications/$APP"

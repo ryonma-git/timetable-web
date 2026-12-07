@@ -1,3 +1,5 @@
+import { validateTimetableDocument } from "./timetableValidation";
+import { normalizeActiveSemester } from "./timetableSnapshot";
 // timetableFile.ts
 // Design: Swiss Grid × Japanese Functional Design
 // .timetable file format: proprietary JSON save format
@@ -18,6 +20,11 @@ import {
 export const TIMETABLE_FILE_VERSION = "1.0";
 export const TIMETABLE_FILE_MIME = "application/json";
 export const TIMETABLE_FILE_EXT = ".timetable";
+
+/** Safari may append a duplicate number after the extension (e.g. .timetable-2). */
+export function isTimetableFileName(name: string): boolean {
+  return /\.timetable(?:-\d+)?$/i.test(name);
+}
 
 export type SemesterSystem = "trimester" | "semester"; // 3学期制 / 2学期制
 
@@ -86,6 +93,8 @@ export interface SemesterMeta {
    * この設定があれば自動計算より優先される
    */
   weekPatternOverrides?: Record<string, number>;
+  /** Explicit temporary weekend class days, persisted with the semester. */
+  weekendOverrides?: Record<string, { saturday?: boolean; sunday?: boolean }>;
   /** カスタムクラスラベル（標準クラス以外に追加したもの） */
   customClasses?: string[];
   /** 学校種別 */
@@ -323,13 +332,17 @@ export function generateBaseEntries(
     }>;
     /** 複週ローテーション基準日（未設定時は startDate を使用） */
     weekCycleStart?: string;
+    /** 曜日単位の手動A/B週指定。 */
+    weekPatternOverrides?: Record<string, number>;
+    /** Explicit temporary weekend class days, persisted with the semester. */
+    weekendOverrides?: Record<string, { saturday?: boolean; sunday?: boolean }>;
     /** 担任クラスの授業基本時間割（二重レイヤー管理 / C案用） */
     homeroomSubjectSchedule?: Record<string, Record<number, string | null>>;
     /** 担任クラスの担当教員基本設定（二重レイヤー管理 / C案用） */
     homeroomTeacherSchedule?: Record<string, Record<number, string | null>>;
   } = {}
 ): TimetableEntry[] {
-  const { periodsPerDay = 6, hasSaturday = false, hasSunday = false, baseSchedule, subjectSchedule, baseSchedules, weekCycleStart, homeroomSubjectSchedule, homeroomTeacherSchedule } = options;
+  const { periodsPerDay = 6, hasSaturday = false, hasSunday = false, baseSchedule, subjectSchedule, baseSchedules, weekCycleStart, weekPatternOverrides, weekendOverrides, homeroomSubjectSchedule, homeroomTeacherSchedule } = options;
   // 複週ローテーションの基準月曜日を決定
   const cycleBaseMonday: Date | null = (baseSchedules && baseSchedules.length > 1) ? (() => {
     const ref = new Date((weekCycleStart ?? startDate) + "T00:00:00");
@@ -347,17 +360,19 @@ export function generateBaseEntries(
 
   for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
     const dayOfWeek = d.getDay();
-    // Skip weekends unless enabled
-    if (dayOfWeek === 6 && !hasSaturday) continue;
-    if (dayOfWeek === 0 && !hasSunday) continue;
+    // Temporary school days use the same persistent metadata on every rebuild.
+    const monday = new Date(d); monday.setDate(monday.getDate() - ((dayOfWeek + 6) % 7));
+    const temporary = weekendOverrides?.[formatDate(monday)];
+    if (dayOfWeek === 6 && !hasSaturday && !temporary?.saturday) continue;
+    if (dayOfWeek === 0 && !hasSunday && !temporary?.sunday) continue;
 
     const dateStr = formatDate(d);
     const weekday = weekdayNames[dayOfWeek];
     const weekday_jp = WEEKDAY_JP[weekday] ?? weekday;
 
     // 複週ローテーション: 今日が何週目かを計算してスケジュールを選択
-    let resolvedBaseSchedule = baseSchedule;
-    let resolvedSubjectSchedule = subjectSchedule;
+    let resolvedBaseSchedule = baseSchedules?.length === 1 ? baseSchedules[0].schedule : baseSchedule;
+    let resolvedSubjectSchedule = baseSchedules?.length === 1 ? baseSchedules[0].subjectSchedule : subjectSchedule;
     if (cycleBaseMonday && baseSchedules && baseSchedules.length > 1) {
       // 今日の月曜日を求める
       const thisDayOfWeek = d.getDay();
@@ -367,15 +382,17 @@ export function generateBaseEntries(
       thisMonday.setHours(0, 0, 0, 0);
       // 基準月曜日からの週数
       const weeksDiff = Math.round((thisMonday.getTime() - cycleBaseMonday.getTime()) / (7 * 24 * 60 * 60 * 1000));
-      const weekIndex = ((weeksDiff % baseSchedules.length) + baseSchedules.length) % baseSchedules.length;
+      const automaticIndex = ((weeksDiff % baseSchedules.length) + baseSchedules.length) % baseSchedules.length;
+      const override = weekPatternOverrides?.[formatDate(thisMonday)];
+      const weekIndex = override !== undefined && Number.isInteger(override) && override >= 0 && override < baseSchedules.length ? override : automaticIndex;
       resolvedBaseSchedule = baseSchedules[weekIndex].schedule;
       resolvedSubjectSchedule = baseSchedules[weekIndex].subjectSchedule;
     }
     // Apply base schedule if provided
-    const daySchedule = resolvedBaseSchedule?.[weekday];
-    const daySubjectSchedule = resolvedSubjectSchedule?.[weekday];
-    const dayHomeroomSubjectSchedule = homeroomSubjectSchedule?.[weekday];
-    const dayHomeroomTeacherSchedule = homeroomTeacherSchedule?.[weekday];
+    const daySchedule = resolvedBaseSchedule?.[weekday] ?? resolvedBaseSchedule?.[weekday.toLowerCase()];
+    const daySubjectSchedule = resolvedSubjectSchedule?.[weekday] ?? resolvedSubjectSchedule?.[weekday.toLowerCase()];
+    const dayHomeroomSubjectSchedule = homeroomSubjectSchedule?.[weekday] ?? homeroomSubjectSchedule?.[weekday.toLowerCase()];
+    const dayHomeroomTeacherSchedule = homeroomTeacherSchedule?.[weekday] ?? homeroomTeacherSchedule?.[weekday.toLowerCase()];
     entries.push({
       date: dateStr,
       weekday,
@@ -404,11 +421,8 @@ export function generateBaseEntries(
 // ─── Serialize / Deserialize ────────────────────────────────────
 
 export function serializeTimetableFile(file: TimetableFile): string {
-  const updated: TimetableFile = {
-    ...file,
-    meta: { ...file.meta, updatedAt: new Date().toISOString() },
-  };
-  return JSON.stringify(updated, null, 2);
+  // Serializing must not turn a read/download into a newer edit on another device.
+  return JSON.stringify(file, null, 2);
 }
 
 export function deserializeTimetableFile(json: string): LoadResult {
@@ -421,17 +435,19 @@ export function deserializeTimetableFile(json: string): LoadResult {
     throw new Error("ファイルの解析に失敗しました。有効なJSONファイルか確認してください。");
   }
 
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("時間割ファイルの形式が正しくありません。");
+  }
   const obj = parsed as Record<string, unknown>;
+  if (!obj.meta || typeof obj.meta !== "object" || typeof (obj.meta as { title?: unknown }).title !== "string") {
+    throw new Error("時間割の基本情報が見つかりません。");
+  }
 
   if (obj.format !== "timetable-app/v1") {
     warnings.push(`不明なフォーマット: ${obj.format}。読み込みを試みます。`);
   }
 
-  const file = obj as unknown as TimetableFile;
-
-  if (!Array.isArray(file.base)) {
-    throw new Error("baseデータが見つかりません。ファイルが破損している可能性があります。");
-  }
+  const file = normalizeActiveSemester(validateTimetableDocument(obj) as TimetableFile);
 
   // 後方互換: modeが未設定の場合は 'single_subject' にフォールバック
   if (!file.meta.mode) {
@@ -454,15 +470,37 @@ export function deserializeTimetableFile(json: string): LoadResult {
 
 // ─── Download helper ───────────────────────────────────────────
 
-export function downloadTimetableFile(file: TimetableFile, filename?: string) {
+const downloadSequences = new Map<string, number>();
+
+export function uniqueTimetableDownloadName(filename: string, title?: string): string {
+  // Safari's duplicate suffix comes after the extension. Our recovery copies
+  // also carry a marker; neither is part of the document's version number.
+  const stem = filename
+    .replace(/\.timetable(?:-\d+)?$/i, "")
+    .replace(/-recovered-\d+$/i, "");
+  const numbered = stem.match(/^(.*)-(\d+)$/);
+  const hasSequence = !!numbered && stem !== title;
+  const base = hasSequence ? numbered![1] : stem;
+  const sourceNumber = hasSequence ? Number(numbered![2]) : 0;
+  const storageKey = `timetable_download_sequence:${base}`;
+  let storedNumber = 0;
+  try { storedNumber = Number(localStorage.getItem(storageKey)) || 0; } catch { /* private mode */ }
+  const next = Math.max(sourceNumber, storedNumber, downloadSequences.get(base) ?? 0) + 1;
+  downloadSequences.set(base, next);
+  try { localStorage.setItem(storageKey, String(next)); } catch { /* keep the in-memory counter */ }
+  return `${base}-${next}${TIMETABLE_FILE_EXT}`;
+}
+
+export function downloadTimetableFile(file: TimetableFile, filename?: string): string {
   const content = serializeTimetableFile(file);
   const blob = new Blob([content], { type: TIMETABLE_FILE_MIME });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = filename ?? `${file.meta.title || "timetable"}${TIMETABLE_FILE_EXT}`;
+  a.download = uniqueTimetableDownloadName(filename ?? `${file.meta.title || "timetable"}${TIMETABLE_FILE_EXT}`, file.meta.title);
   a.click();
   URL.revokeObjectURL(url);
+  return a.download;
 }
 
 // ─── ZIP Legacy Import ─────────────────────────────────────────
@@ -555,9 +593,10 @@ export async function importFromZip(zipFile: File): Promise<ZipImportResult> {
     subjects: [],
   };
 
+  const validated = validateTimetableDocument(timetableFile) as TimetableFile;
   return {
-    file: timetableFile,
-    effective: finalEffective,
+    file: validated,
+    effective: applyOverrides(validated.base, validated.ops ?? []).effective,
     warnings,
     loadedFiles,
   };

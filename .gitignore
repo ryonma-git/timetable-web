@@ -118,3 +118,5 @@ client/public/templates/teaching/packages/
 
 # 同期スナップショット(ローカルデータ)
 .sync-data/
+.vercel
+.env*

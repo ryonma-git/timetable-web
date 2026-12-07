@@ -1,9 +1,10 @@
 // Design: Swiss Grid × Japanese Functional Design
 // Main layout: 3-pane (sidebar | grid | inspector) with mobile hamburger menu
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { useTimetable } from "@/contexts/TimetableContext";
 import { useGoogleDrive } from "@/contexts/GoogleDriveContext";
+import { usesAccountSync } from "@/lib/googleAccount";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { Sidebar } from "@/components/Sidebar";
 import { WeekGrid } from "@/components/WeekGrid";
@@ -11,7 +12,7 @@ import { Inspector } from "@/components/Inspector";
 import { StatsView, HistoryView, AuditView } from "@/components/StatsView";
 import { TeachingPlanView } from "@/components/TeachingPlanView";
 import { Button } from "@/components/ui/button";
-import { Printer, Save, Menu, FileSpreadsheet, FileInput, MoreHorizontal, CalendarDays, Database, ChevronLeft, ChevronRight } from "lucide-react";
+import { Printer, Save, Menu, FileSpreadsheet, FileInput, MoreHorizontal, CalendarDays, Database, ChevronLeft, ChevronRight, HelpCircle } from "lucide-react";
 import { SemesterTabs } from "@/components/SemesterTabs";
 import { PrintPreviewDialog } from "@/components/PrintPreviewDialog";
 import { AutoRestoreDialog } from "@/components/AutoRestoreDialog";
@@ -32,11 +33,16 @@ import {
   DrawerContent,
 } from "@/components/ui/drawer";
 import { useSidebarStyle } from "@/hooks/useSidebarStyle";
+import { PhoneMirror } from "@/components/PhoneMirror";
 import { SyncIndicator } from "@/components/SyncIndicator";
+import { WelcomePanel } from "@/components/WelcomePanel";
+import { DataHelpDialog } from "@/components/DataHelpDialog";
+import { LocalRecoveryDialog } from "@/components/LocalRecoveryDialog";
 
 export default function Home() {
   const {
-    activeTab, isLoaded, currentFile, isDirty, lastFileSavedAt,
+    activeTab, isLoaded, currentFile, currentSnapshot, isDirty, lastFileSavedAt, localSaveStatus, localSavedAt, localSaveConflict,
+    allOps, activeSemesterIndex,
     saveFile, exportCSV, exportEffective, exportOverride,
     currentWeekMonday, navigateWeek, goToToday,
   } = useTimetable();
@@ -48,52 +54,29 @@ export default function Home() {
     return `${currentWeekMonday.getMonth() + 1}/${currentWeekMonday.getDate()} 〜 ${end.getMonth() + 1}/${end.getDate()}`;
   })();
 
-  const { syncStatus, lastSyncedAt } = useGoogleDrive();
+  const { accountStatus, isLoggedIn, syncToDrive } = useGoogleDrive();
   const { t, language } = useLanguage();
 
-  // 未保存時間計測（最後のファイル保存 or Drive同期からの経過時間）
-  const [unsavedMinutes, setUnsavedMinutes] = useState(0);
-  const [reminderDismissed, setReminderDismissed] = useState(false);
-
-  // Drive同期後も「保存済み」と判断するための最終保存日時
-  // ファイル保存 or Drive同期のいずれか新しい方を使う
-  const lastSavedAt = (() => {
-    if (!lastFileSavedAt && !lastSyncedAt) return null;
-    if (!lastFileSavedAt) return lastSyncedAt;
-    if (!lastSyncedAt) return lastFileSavedAt;
-    return lastFileSavedAt > lastSyncedAt ? lastFileSavedAt : lastSyncedAt;
-  })();
-
-  // isDirty だが Drive同期完了直後は「保存済み」扱い
-  const isEffectivelyDirty = isDirty && syncStatus !== "synced";
-
-  // 経過時間を毎分更新
+  // A downloaded file copy, browser persistence and server sync are separate outcomes.
+  // Register this once here; desktop/mobile sidebars must not upload the same save twice.
+  const observedFileSave = useRef(lastFileSavedAt?.getTime() ?? null);
   useEffect(() => {
-    if (!isLoaded) return;
-    const tick = () => {
-      if (!isEffectivelyDirty) {
-        setReminderDismissed(false);
-        setUnsavedMinutes(0);
-        return;
-      }
-      if (!lastSavedAt) {
-        setUnsavedMinutes(-1);
-        return;
-      }
-      const mins = Math.floor((Date.now() - lastSavedAt.getTime()) / 60000);
-      setUnsavedMinutes(mins);
-    };
-    tick();
-    const id = setInterval(tick, 60000);
-    return () => clearInterval(id);
-  }, [isLoaded, isEffectivelyDirty, lastSavedAt]);
+    const savedAt = lastFileSavedAt?.getTime() ?? null;
+    const isNewDownload = savedAt !== null && savedAt !== observedFileSave.current;
+    observedFileSave.current = savedAt;
+    if (isNewDownload && accountStatus && !usesAccountSync(accountStatus) && isLoggedIn && isLoaded && currentSnapshot && !localSaveConflict) {
+      void syncToDrive(currentSnapshot, allOps, activeSemesterIndex).catch(() => {
+        // The Drive state exposes the error and its retry action in the sidebar.
+      });
+    }
+  }, [lastFileSavedAt, accountStatus, isLoggedIn, isLoaded, currentSnapshot, allOps, activeSemesterIndex, syncToDrive, localSaveConflict]);
 
-  // ページ離脱時の警告（beforeunload）
+  const localSaveIncomplete = isLoaded && localSaveStatus !== "saved";
   const handleBeforeUnload = useCallback((e: BeforeUnloadEvent) => {
-    if (!isDirty) return;
+    if (!localSaveIncomplete) return;
     e.preventDefault();
-    e.returnValue = "未保存の変更があります。ページを閉じると変更内容は失われます。";
-  }, [isDirty]);
+    e.returnValue = ""; // Browsers provide their own wording; do not claim synced data is lost.
+  }, [localSaveIncomplete]);
 
   useEffect(() => {
     window.addEventListener("beforeunload", handleBeforeUnload);
@@ -108,6 +91,8 @@ export default function Home() {
   const [showPatchImport, setShowPatchImport] = useState(false);
   const [showPeriodTimes, setShowPeriodTimes] = useState(false);
   const [showHolidaySettings, setShowHolidaySettings] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [showLocalRecovery, setShowLocalRecovery] = useState(false);
 
   // ネイティブ（Macラッパー）メニューからの操作を受け付けるブリッジ（Home管轄のダイアログ）
   useEffect(() => {
@@ -127,26 +112,21 @@ export default function Home() {
   // Update page title
   useEffect(() => {
     const title = currentFile?.meta.title ?? t("home.titleFallback");
-    document.title = isEffectivelyDirty ? `● ${title}` : title;
-  }, [currentFile, isEffectivelyDirty, t]);
-
-  // 保存後にリマインダーを非表示
-  useEffect(() => {
-    if (!isEffectivelyDirty) {
-      setReminderDismissed(false);
-    }
-  }, [isEffectivelyDirty]);
+    document.title = localSaveIncomplete ? `● ${title}` : title;
+  }, [currentFile, localSaveIncomplete, t]);
 
   return (
-    <div className="flex h-screen overflow-hidden bg-background">
+    <div className="flex h-dvh overflow-hidden bg-background">
       <AutoRestoreDialog />
+      <DataHelpDialog open={showHelp} onClose={() => setShowHelp(false)} onRecovery={() => { setShowHelp(false); setShowLocalRecovery(true); }} />
+      <LocalRecoveryDialog open={showLocalRecovery} onClose={() => setShowLocalRecovery(false)} />
 
       <PrintPreviewDialog open={showPrintPreview} onClose={() => setShowPrintPreview(false)} />
       {/* エクスポートダイアログ：通常 or GCalタブ直接開き */}
       <ExportDialog
         open={showExportDialog || showExportGCal}
         onClose={() => { setShowExportDialog(false); setShowExportGCal(false); }}
-        initialTab={showExportGCal ? "ics" : undefined}
+        initialTab={showExportGCal ? "ics" : "excel"}
         exportCSV={exportCSV}
         exportEffective={exportEffective}
         exportOverride={exportOverride}
@@ -168,7 +148,7 @@ export default function Home() {
         >
           <DrawerContent className="lg:hidden max-h-[85vh] bg-sidebar text-sidebar-foreground border-sidebar-border flex flex-col">
             <div className="overflow-y-auto overscroll-contain flex-1">
-              <Sidebar onClose={() => setMobileSidebarOpen(false)} isBottomSheet />
+              <Sidebar onClose={() => setMobileSidebarOpen(false)} isBottomSheet registerGlobalActions={false} />
             </div>
           </DrawerContent>
         </Drawer>
@@ -185,7 +165,7 @@ export default function Home() {
             transition-transform duration-300 ease-in-out
             ${mobileSidebarOpen ? "translate-x-0" : "-translate-x-full"}
           `}>
-            <Sidebar onClose={() => setMobileSidebarOpen(false)} />
+            <Sidebar onClose={() => setMobileSidebarOpen(false)} registerGlobalActions={false} />
           </div>
         </>
       )}
@@ -198,6 +178,7 @@ export default function Home() {
             {/* Hamburger button (mobile only) */}
             <button
               className="lg:hidden p-1.5 rounded hover:bg-muted transition-colors shrink-0"
+              aria-label={language === "ja" ? "メニューを開く" : "Open menu"}
               onClick={() => setMobileSidebarOpen(true)}
             >
               <Menu size={18} />
@@ -221,30 +202,29 @@ export default function Home() {
                 })()}
               </span>
             )}
-            {/* 未保存バッジ：Drive同期完了後は非表示 */}
-            {isEffectivelyDirty && (
-              <button
-                onClick={saveFile}
-                title={t("home.saveLocalTitle")}
-                className={`flex items-center gap-1 text-xs rounded px-1.5 py-0.5 border shrink-0 transition-colors hover:opacity-80 ${
-                  unsavedMinutes >= 30
-                    ? "bg-red-50 text-red-600 border-red-200 font-medium"
-                    : unsavedMinutes >= 10
-                    ? "bg-orange-50 text-orange-600 border-orange-200"
-                    : "bg-amber-50 text-amber-600 border-amber-200"
-                }`}
+            {isLoaded && (
+              <span
+                role="status"
+                title={localSavedAt ? `${language === "ja" ? "この端末の保存時刻" : "Saved on this device"}: ${localSavedAt.toLocaleString()}` : undefined}
+                className={`text-[11px] rounded px-1.5 py-0.5 border shrink-0 ${localSaveStatus === "error" || localSaveStatus === "conflict" ? "bg-red-50 text-red-700 border-red-200" : "text-muted-foreground border-border"}`}
               >
-                <Save size={10} className="shrink-0" />
-                <span>{unsavedMinutes === -1 ? t("common.unsaved") : unsavedMinutes >= 60 ? `${Math.floor(unsavedMinutes / 60)}h ${t("common.unsaved")}` : unsavedMinutes >= 1 ? `${unsavedMinutes}m ${t("common.unsaved")}` : t("common.unsaved")}</span>
-              </button>
+                {language === "ja"
+                  ? localSaveStatus === "saved" ? "端末に保存済み" : localSaveStatus === "conflict" ? "保存の競合" : localSaveStatus === "error" ? "端末保存に失敗" : "端末に保存中…"
+                  : localSaveStatus === "saved" ? "Saved on device" : localSaveStatus === "conflict" ? "Save conflict" : localSaveStatus === "error" ? "Device save failed" : "Saving on device…"}
+              </span>
             )}
             {/* スマホ連動の状態（有効時のみ表示） */}
+            {["localhost", "127.0.0.1"].includes(location.hostname) && <PhoneMirror />}
             <SyncIndicator />
           </div>
+          <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0" onClick={() => setShowHelp(true)}
+            aria-label={language === "ja" ? "使い方・データの保存" : "Help and data storage"}>
+            <HelpCircle size={17} />
+          </Button>
           {isLoaded && (
             <div className="flex items-center gap-1.5 shrink-0">
               {/* Save button: モバイルのみ表示 */}
-              {isEffectivelyDirty && (
+              {isDirty && (
                 <Button
                   variant="default"
                   size="sm"
@@ -252,7 +232,7 @@ export default function Home() {
                   className="h-7 gap-1.5 text-xs sm:hidden"
                 >
                   <Save size={12} />
-                  {t("common.save")}
+                  {language === "ja" ? "控えを保存" : "File copy"}
                 </Button>
               )}
               {/* Desktop: individual buttons / Mobile: collapsed into "..." menu */}
@@ -345,6 +325,23 @@ export default function Home() {
             </div>
           )}
         </div>
+        {isLoaded && localSaveConflict && (
+          <div role="alert" className="px-3 py-2 text-xs bg-amber-50 text-amber-950 border-b border-amber-200 space-y-2">
+            <p>{language === "ja" ? "他のタブで変更が保存されました。上書きと自動同期を止めています。確認する前に、この画面の内容をファイルとして保存してください。" : "Another tab saved changes. Overwriting and automatic sync are paused. Save this screen to a file before reviewing the saved version."}</p>
+            {localSaveStatus === "conflict" && <p>{language === "ja" ? "この画面の内容は復元用コピーにも保管しました。" : "This screen is also retained as a recovery copy."}</p>}
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={saveFile}>{language === "ja" ? "この画面をファイル保存" : "Save this screen to a file"}</Button>
+              <Button size="sm" variant="outline" onClick={() => window.dispatchEvent(new Event("app:restoreLocal"))}>{language === "ja" ? "保存済みの内容を確認" : "Review the saved copy"}</Button>
+              <Button size="sm" variant="ghost" onClick={() => setShowLocalRecovery(true)}>{language === "ja" ? "復元用コピー" : "Recovery copies"}</Button>
+            </div>
+          </div>
+        )}
+        {isLoaded && localSaveStatus === "error" && (
+          <div role="alert" className="flex items-center justify-between gap-2 px-3 py-2 text-xs bg-red-50 text-red-700 border-b border-red-200">
+            <span>{language === "ja" ? "この端末への自動保存に失敗しました。閉じる前にファイルの控えを保存してください。" : "Automatic device saving failed. Save a file copy before closing."}</span>
+            <Button size="sm" variant="outline" className="shrink-0" onClick={saveFile}>{language === "ja" ? "ファイルとして保存" : "Save a file copy"}</Button>
+          </div>
+        )}
         {/* 週移動バー（モバイル専用・固定）。
             従来は週移動がサイドバー内にあり、iPhoneでは開いてスクロールしないと
             前週/次週へ飛べなかったため、時間割表示中は常に手が届く位置に置く。 */}
@@ -381,16 +378,17 @@ export default function Home() {
         {isLoaded && <SemesterTabs />}
         {/* Content area */}
         <div className="flex-1 flex overflow-hidden relative">
-          {activeTab === "grid" && (
+          {!isLoaded && <WelcomePanel onHelp={() => setShowHelp(true)} />}
+          {isLoaded && activeTab === "grid" && (
             <>
               <WeekGrid />
               <Inspector />
             </>
           )}
-          {activeTab === "stats" && <StatsView />}
-          {activeTab === "history" && <HistoryView />}
-          {activeTab === "audit" && <AuditView />}
-          {activeTab === "teachingPlan" && <TeachingPlanView />}
+          {isLoaded && activeTab === "stats" && <StatsView />}
+          {isLoaded && activeTab === "history" && <HistoryView />}
+          {isLoaded && activeTab === "audit" && <AuditView />}
+          {isLoaded && activeTab === "teachingPlan" && <TeachingPlanView />}
         </div>
       </main>
     </div>

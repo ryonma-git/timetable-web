@@ -1,3 +1,4 @@
+import { exportLessonLabel, exportWeekDates } from "./exportDisplay";
 // exportUtils.ts
 // Design: Swiss Grid × Japanese Functional Design
 // エクスポートユーティリティ: 年間集計CSV・Excel・PDF・PNG
@@ -170,7 +171,7 @@ export async function exportTimetableExcel(
 ): Promise<void> {
   const ExcelJS = await import("exceljs");
   const { getClassColor } = await import("./gradeColors");
-  const { getMondayOfWeek, getWeekDates, formatDateJP } = await import("./timetable");
+  const { formatDateJP } = await import("./timetable");
 
   const wb = new ExcelJS.Workbook();
   wb.creator = "時間割管理アプリ";
@@ -180,19 +181,17 @@ export async function exportTimetableExcel(
 
   for (const mondayStr of weekMondayStrs) {
     const monday = new Date(mondayStr + "T00:00:00");
-    const fri = new Date(monday);
-    fri.setDate(fri.getDate() + 4);
     const sheetName = `${monday.getMonth() + 1}月${monday.getDate()}日週`;
     const ws = wb.addWorksheet(sheetName);
 
-    const weekDates = getWeekDates(monday, { includeSaturday: false, includeSunday: false });
+    const weekDates = exportWeekDates(mondayStr, effectiveEntries);
 
     // Header row: 時限 + 曜日（クラス列 + 備考列）
     ws.columns = [
       { header: "時限", key: "period", width: 6 },
       ...weekDates.flatMap((date, i) => [
         { header: formatDateJP(date), key: `d${i}`, width: 14 },
-        ...(showReason ? [{ header: `${formatDateJP(date)}_備考`, key: `r${i}`, width: 12 }] : []),
+        ...(showReason ? [{ header: `${formatDateJP(date)}\n備考`, key: `r${i}`, width: 14 }] : []),
       ]),
     ];
 
@@ -200,13 +199,13 @@ export async function exportTimetableExcel(
     headerRow.eachCell(cell => {
       cell.font = { bold: true };
       cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE8EAF6" } };
-      cell.alignment = { horizontal: "center", vertical: "middle" };
+      cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
       cell.border = {
         top: { style: "thin" }, bottom: { style: "medium" },
         left: { style: "thin" }, right: { style: "thin" },
       };
     });
-    headerRow.height = 18;
+    headerRow.height = showReason ? 34 : 22;
 
     // Data rows
     for (let period = 1; period <= 6; period++) {
@@ -221,12 +220,12 @@ export async function exportTimetableExcel(
           rowData[`d${di}`] = "";
           if (showReason) rowData[`r${di}`] = "";
         } else {
-          rowData[`d${di}`] = cls;
+          rowData[`d${di}`] = exportLessonLabel(slot);
           if (showReason) rowData[`r${di}`] = reason;
         }
       }
       const row = ws.addRow(rowData);
-      row.height = 22;
+      row.height = Object.values(rowData).some(value => typeof value === "string" && value.includes("\n")) ? 32 : 22;
 
       // Style cells
       for (let di = 0; di < weekDates.length; di++) {

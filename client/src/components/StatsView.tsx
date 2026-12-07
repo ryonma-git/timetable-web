@@ -241,7 +241,7 @@ function SemesterStatsView({
 // ─── Annual Stats (all semesters) ────────────────────────────
 
 function AnnualStatsView() {
-  const { currentFile, asOfDate } = useTimetable();
+  const { currentSnapshot: currentFile, asOfDate } = useTimetable();
   const { gradeColors } = useGradeColors();
   const { language, t } = useLanguage();
 

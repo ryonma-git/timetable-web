@@ -10,6 +10,7 @@
 // 差し替えても本ストアは無改修（中身を解釈しないため）。
 
 import crypto from "node:crypto";
+import { PostgresAccountStore } from "./accountPostgres.js";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -69,8 +70,10 @@ export class FileSyncStore implements SyncStore {
     try {
       const raw = await fsp.readFile(this.curFile, "utf-8");
       return JSON.parse(raw) as Snapshot;
-    } catch {
-      return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      // A corrupt or unreadable snapshot is not an empty server. Never reset its version.
+      throw error;
     }
   }
 
@@ -80,35 +83,51 @@ export class FileSyncStore implements SyncStore {
     baseVersion?: number | null;
     device?: string;
   }): Promise<PutResult> {
-    const cur = await this.get();
-    const curVersion = cur?.version ?? 0;
-
-    // 競合検知: baseVersion を明示してきた場合、サーバ現版と食い違えば 409。
-    if (
-      input.baseVersion !== undefined &&
-      input.baseVersion !== null &&
-      input.baseVersion !== curVersion
-    ) {
-      return {
-        ok: false,
-        conflict: true,
-        serverVersion: curVersion,
-        updatedAt: cur?.updatedAt ?? "",
-      };
+    // The lock covers read/compare/history/current, including other server processes.
+    // Fail closed if a crashed process left a lock; never guess that a live writer is stale.
+    const lock = path.join(this.dir, ".write-lock");
+    const deadline = Date.now() + 5_000;
+    while (true) {
+      try { await fsp.mkdir(lock); break; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (Date.now() >= deadline) throw new Error("sync_storage_busy");
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
     }
+    try {
+      const cur = await this.get();
+      const curVersion = cur?.version ?? 0;
 
-    const snap: Snapshot = {
-      version: curVersion + 1,
-      updatedAt: input.updatedAt,
-      savedAt: new Date().toISOString(),
-      device: input.device,
-      payload: input.payload,
-    };
-    // 版を残してから現行を差し替え（原子性重視: tmp→rename）
-    await this.writeAtomic(path.join(this.verDir, `v${snap.version}.json`), snap);
-    await this.writeAtomic(this.curFile, snap);
-    await this.pruneVersions();
-    return { ok: true, version: snap.version };
+      // 競合検知: baseVersion を明示してきた場合、サーバ現版と食い違えば 409。
+      if (
+        input.baseVersion !== undefined &&
+        input.baseVersion !== null &&
+        input.baseVersion !== curVersion
+      ) {
+        return {
+          ok: false,
+          conflict: true,
+          serverVersion: curVersion,
+          updatedAt: cur?.updatedAt ?? "",
+        };
+      }
+
+      const snap: Snapshot = {
+        version: curVersion + 1,
+        updatedAt: input.updatedAt,
+        savedAt: new Date().toISOString(),
+        device: input.device,
+        payload: input.payload,
+      };
+      // 版を残してから現行を差し替え（原子性重視: tmp→rename）
+      await this.writeAtomic(path.join(this.verDir, `v${snap.version}.json`), snap);
+      await this.writeAtomic(this.curFile, snap);
+      await this.pruneVersions();
+      return { ok: true, version: snap.version };
+    } finally {
+      await fsp.rmdir(lock);
+    }
   }
 
   async listVersions(limit = KEEP_VERSIONS) {
@@ -163,21 +182,50 @@ export class FileSyncStore implements SyncStore {
  * 環境変数 KV_REST_API_URL / KV_REST_API_TOKEN（Vercel KV連携が自動注入）で動く。
  * キー: tt:snapshot(現行) / tt:v{n}(各版) / tt:index(版メタのJSON配列, cap KEEP)。
  */
+export const KV_PUT_SCRIPT = `
+local raw = redis.call('GET', KEYS[1])
+local current = raw and cjson.decode(raw) or nil
+local version = current and current.version or 0
+local input = cjson.decode(ARGV[1])
+if input.baseVersion ~= nil and input.baseVersion ~= cjson.null and input.baseVersion ~= version then
+  return cjson.encode({ok=false, conflict=true, serverVersion=version, updatedAt=current and current.updatedAt or ''})
+end
+local snap = {version=version+1, updatedAt=input.updatedAt, savedAt=input.savedAt}
+if input.device then snap.device=input.device end
+-- Keep payload JSON opaque: Lua cjson otherwise turns empty JS arrays into objects.
+local metadata = cjson.encode(snap)
+local encoded = string.sub(metadata, 1, -2) .. ',"payload":' .. ARGV[3] .. '}'
+local indexRaw = redis.call('GET', KEYS[2])
+local index = indexRaw and cjson.decode(indexRaw) or {}
+table.insert(index, snap.version)
+while #index > tonumber(ARGV[2]) do
+  table.remove(index, 1)
+end
+if snap.version > tonumber(ARGV[2]) then redis.call('DEL', KEYS[4]) end
+redis.call('SET', KEYS[3], encoded)
+redis.call('SET', KEYS[1], encoded)
+redis.call('SET', KEYS[2], cjson.encode(index))
+return cjson.encode({ok=true, version=snap.version})
+`;
+
 export class KvSyncStore implements SyncStore {
   kind = "kv";
   constructor(
     private url: string,
-    private token: string
+    private token: string,
+    private prefix = "tt"
   ) {}
 
   private async cmd(...args: (string | number)[]): Promise<unknown> {
     const res = await fetch(this.url, {
+      signal: AbortSignal.timeout(8_000),
       method: "POST",
       headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
       body: JSON.stringify(args),
     });
     if (!res.ok) throw new Error(`KV error ${res.status}: ${await res.text()}`);
-    const j = (await res.json()) as { result?: unknown };
+    const j = (await res.json()) as { result?: unknown; error?: string };
+    if (j.error) throw new Error("KV command failed");
     return j.result;
   }
   private async getJson<T>(key: string): Promise<T | null> {
@@ -186,7 +234,7 @@ export class KvSyncStore implements SyncStore {
   }
 
   async get(): Promise<Snapshot | null> {
-    return this.getJson<Snapshot>("tt:snapshot");
+    return this.getJson<Snapshot>(`${this.prefix}:snapshot`);
   }
 
   async put(input: {
@@ -195,46 +243,27 @@ export class KvSyncStore implements SyncStore {
     baseVersion?: number | null;
     device?: string;
   }): Promise<PutResult> {
-    const cur = await this.get();
-    const curVersion = cur?.version ?? 0;
-    if (
-      input.baseVersion !== undefined &&
-      input.baseVersion !== null &&
-      input.baseVersion !== curVersion
-    ) {
-      return { ok: false, conflict: true, serverVersion: curVersion, updatedAt: cur?.updatedAt ?? "" };
-    }
-    const snap: Snapshot = {
-      version: curVersion + 1,
-      updatedAt: input.updatedAt,
-      savedAt: new Date().toISOString(),
-      device: input.device,
-      payload: input.payload,
-    };
-    await this.cmd("SET", `tt:v${snap.version}`, JSON.stringify(snap));
-    await this.cmd("SET", "tt:snapshot", JSON.stringify(snap));
-    // 版インデックス更新（cap KEEP、古い版キーは掃除）
-    const idx = (await this.getJson<number[]>("tt:index")) ?? [];
-    idx.push(snap.version);
-    const prune = idx.slice(0, Math.max(0, idx.length - KEEP_VERSIONS));
-    const kept = idx.slice(-KEEP_VERSIONS);
-    await this.cmd("SET", "tt:index", JSON.stringify(kept));
-    for (const v of prune) await this.cmd("DEL", `tt:v${v}`).catch(() => undefined);
-    return { ok: true, version: snap.version };
+    // One Redis command performs CAS, version allocation, history, and pruning.
+    const baseVersion = input.baseVersion ?? (await this.get())?.version ?? 0;
+    const nextVersion = baseVersion + 1;
+    const result = await this.cmd("EVAL", KV_PUT_SCRIPT, 4, `${this.prefix}:snapshot`, `${this.prefix}:index`,
+      `${this.prefix}:v${nextVersion}`, `${this.prefix}:v${Math.max(0, nextVersion - KEEP_VERSIONS)}`,
+      JSON.stringify({ updatedAt: input.updatedAt, baseVersion, device: input.device, savedAt: new Date().toISOString() }), KEEP_VERSIONS, JSON.stringify(input.payload));
+    return JSON.parse(result as string) as PutResult;
   }
 
   async listVersions(limit = KEEP_VERSIONS) {
-    const idx = ((await this.getJson<number[]>("tt:index")) ?? []).slice(-limit).reverse();
+    const idx = ((await this.getJson<number[]>(`${this.prefix}:index`)) ?? []).slice(-limit).reverse();
     const out: Array<Pick<Snapshot, "version" | "updatedAt" | "savedAt" | "device">> = [];
     for (const v of idx) {
-      const s = await this.getJson<Snapshot>(`tt:v${v}`);
+      const s = await this.getJson<Snapshot>(`${this.prefix}:v${v}`);
       if (s) out.push({ version: s.version, updatedAt: s.updatedAt, savedAt: s.savedAt, device: s.device });
     }
     return out;
   }
 
   async getVersion(version: number): Promise<Snapshot | null> {
-    return this.getJson<Snapshot>(`tt:v${version}`);
+    return this.getJson<Snapshot>(`${this.prefix}:v${version}`);
   }
 }
 
@@ -247,4 +276,24 @@ export function getSyncStore(): SyncStore {
     _store = url && token ? new KvSyncStore(url, token) : new FileSyncStore();
   }
   return _store;
+}
+
+/** Google sub is stable across devices. Hash it for bounded path and Redis key components. */
+function accountKv() {
+  if (process.env.KV_REST_API_URL && process.env.KV_REST_API_TOKEN) return { url: process.env.KV_REST_API_URL, token: process.env.KV_REST_API_TOKEN };
+  if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) return { url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN };
+  return null;
+}
+
+export function accountStoreReady(): boolean {
+  return !process.env.VERCEL || Boolean(process.env.TIMETABLE_DATABASE_URL || accountKv());
+}
+
+export function getAccountSyncStore(subject: string): SyncStore {
+  const key = crypto.createHash("sha256").update(subject).digest("hex");
+  if (process.env.TIMETABLE_DATABASE_URL) return new PostgresAccountStore(process.env.TIMETABLE_DATABASE_URL, key);
+  const kv = accountKv();
+  if (kv) return new KvSyncStore(kv.url, kv.token, `tt:account:${key}`);
+  if (!accountStoreReady()) throw new Error("durable_storage_required");
+  return new FileSyncStore(path.join(process.env.SYNC_DATA_DIR || path.join(repoRoot(), ".sync-data"), "accounts", key));
 }

@@ -4,6 +4,9 @@
 // ドラッグ＆ドロップ対応、partial / full_replace の2モード
 
 import { useState, useCallback, useRef, useEffect } from "react";
+import { AiReadingPanel } from "@/components/AiReadingPanel";
+import { ReadingPreview } from "@/components/ReadingPreview";
+import { readingPrompt } from "@/lib/aiReading";
 import { useTimetable } from "@/contexts/TimetableContext";
 import {
   Dialog,
@@ -16,6 +19,8 @@ import { cn } from "@/lib/utils";
 import { Upload, FileJson, AlertTriangle, CheckCircle2, X, Info, Download, BookOpen } from "lucide-react";
 import { toast } from "sonner";
 import type { OverrideOp } from "@/lib/timetable";
+import { buildFullReplacementOps } from "@/lib/timetableMutations";
+import { overrideOpSchema } from "@/lib/timetableValidation";
 import { useLanguage } from "@/contexts/LanguageContext";
 import type { TranslationKey } from "@/contexts/LanguageContext";
 
@@ -53,6 +58,7 @@ function parsePatchFile(json: string, t: (k: TranslationKey) => string): ParseRe
     throw new Error(t("patch.errInvalidJson"));
   }
 
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(t("patch.errInvalidJson"));
   const obj = parsed as Record<string, unknown>;
 
   if (obj.format !== "timetable-patch/v1") {
@@ -72,17 +78,11 @@ function parsePatchFile(json: string, t: (k: TranslationKey) => string): ParseRe
   const dateSet = new Set<string>();
 
   for (let i = 0; i < (obj.ops as unknown[]).length; i++) {
-    const op = (obj.ops as Record<string, unknown>[])[i];
-    if (!op.op || !op.date) {
-      warnings.push(wf(t, "patch.errNoOpField", { i }));
-      continue;
-    }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(op.date as string)) {
-      warnings.push(wf(t, "patch.errBadDate", { i, date: String(op.date) }));
-      continue;
-    }
-    dateSet.add(op.date as string);
-    validOps.push(op as unknown as OverrideOp);
+    const result = overrideOpSchema.safeParse((obj.ops as unknown[])[i]);
+    if (!result.success) throw new Error(`変更 ${i + 1}: ${result.error.issues[0].message}`);
+    const op = result.data as OverrideOp;
+    dateSet.add(op.date);
+    validOps.push(op);
   }
 
   if (validOps.length === 0) {
@@ -235,7 +235,7 @@ interface Props {
 }
 
 export function PatchImportDialog({ open, onClose }: Props) {
-  const { applyOps } = useTimetable();
+  const { applyOps, effectiveEntries, semester, classList } = useTimetable();
   const { t, language } = useLanguage();
   const [isDragging, setIsDragging] = useState(false);
   const [parseResult, setParseResult] = useState<ParseResult | null>(null);
@@ -299,23 +299,14 @@ export function PatchImportDialog({ open, onClose }: Props) {
       const desc = parseResult.patch.description
         ?? `パッチインポート (${parseResult.patch.mode === "full_replace" ? "全書き換え" : "部分書き換え"}) ${parseResult.affectedDates[0]}〜${parseResult.affectedDates[parseResult.affectedDates.length - 1]}`;
 
-      // full_replace: dateRange内の全コマをクリアするopsを先頭に挿入
-      let opsToApply = [...parseResult.patch.ops];
-      if (parseResult.patch.mode === "full_replace" && parseResult.patch.dateRange) {
-        const { start, end } = parseResult.patch.dateRange;
-        const clearOps: OverrideOp[] = [];
-        const startD = new Date(start + "T00:00:00");
-        const endD = new Date(end + "T00:00:00");
-        for (let d = new Date(startD); d <= endD; d.setDate(d.getDate() + 1)) {
-          const dateStr = d.toISOString().slice(0, 10);
-          for (let p = 1; p <= 6; p++) {
-            clearOps.push({ op: "clear_period_class", date: dateStr, period: p, clear_all_classes: true });
-          }
-        }
-        opsToApply = [...clearOps, ...parseResult.patch.ops];
+      let opsToApply = parseResult.patch.ops;
+      if (parseResult.patch.mode === "full_replace") {
+        if (!parseResult.patch.dateRange) throw new Error("全書き換えには対象期間が必要です。");
+        opsToApply = buildFullReplacementOps(effectiveEntries, parseResult.patch.dateRange, opsToApply);
       }
-
-      applyOps(opsToApply, desc);
+      const result = applyOps(opsToApply, desc);
+      const failure = result.find(item => item.level === "error" || item.level === "warn");
+      if (failure) throw new Error(failure.message);
       toast.success(
         wf(t, "patch.toastDone", { n: parseResult.opsCount }),
         { description: parseResult.patch.description ?? undefined }
@@ -334,7 +325,7 @@ export function PatchImportDialog({ open, onClose }: Props) {
 
   return (
     <Dialog open={open} onOpenChange={v => !v && onClose()}>
-      <DialogContent className="max-w-lg w-[95vw] flex flex-col gap-0 p-0">
+      <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto w-[95vw] flex flex-col gap-0 p-0">
         <DialogHeader className="px-5 pt-4 pb-3 border-b border-border">
           <DialogTitle className="text-base font-bold flex items-center gap-2">
             <Upload size={16} />
@@ -342,6 +333,14 @@ export function PatchImportDialog({ open, onClose }: Props) {
           </DialogTitle>
         </DialogHeader>
 
+        {open && semester && <div className="px-5 pt-3"><AiReadingPanel mode="patch" onStart={()=>{setParseResult(null); setParseError(null);}}
+          prompt={readingPrompt("patch", {...semester, classList})} onRead={json=>{
+            setParseResult(null);
+            const result = parsePatchFile(json, t);
+            if (result.patch.mode !== "partial" || result.patch.ops.some(op=>!["set_period_class","clear_period_class","set_period_reason","set_day_reason"].includes(op.op))) throw new Error(language === "ja" ? "読み取った変更の形式を確認してください。" : "Check the proposed changes.");
+            setParseResult(result);
+            setParseError(null);
+          }}/></div>}
         {/* Download templates section */}
         <div className="px-5 py-3 border-b border-border bg-muted/20">
           <p className="text-xs text-muted-foreground mb-2 font-medium">{t("patch.templateSection")}</p>
@@ -447,6 +446,7 @@ export function PatchImportDialog({ open, onClose }: Props) {
                 </div>
               </div>
 
+              <ReadingPreview mode="patch" json={JSON.stringify(parseResult.patch)}/>
               {/* Summary */}
               <div className="rounded-lg border border-border bg-muted/20 p-3 space-y-2 text-sm">
                 {parseResult.patch.description && (

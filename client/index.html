@@ -2,7 +2,7 @@
 <html lang="ja">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>時間割管理</title>
     <meta name="description" content="学級担任・教科担任のための週間時間割管理アプリ" />
 
@@ -37,22 +37,8 @@
   </head>
   <body>
     <div id="root"></div>
-    <!-- Google Identity Services -->
-    <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script type="module" src="/src/main.tsx"></script>
-    <!-- Service Worker 登録 -->
-    <script>
-      if ('serviceWorker' in navigator) {
-        window.addEventListener('load', function() {
-          navigator.serviceWorker.register('sw.js')
-            .then(function(reg) { console.log('SW registered:', reg.scope); })
-            .catch(function(err) { console.warn('SW registration failed:', err); });
-        });
-      }
-    </script>
-    <script
-      defer
-      src="%VITE_ANALYTICS_ENDPOINT%/umami"
-      data-website-id="%VITE_ANALYTICS_WEBSITE_ID%"></script>
+    <!-- TIMETABLE_PWA_REGISTRATION -->
+    <!-- TIMETABLE_ANALYTICS -->
   </body>
 </html>

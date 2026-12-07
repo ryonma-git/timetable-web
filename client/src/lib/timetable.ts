@@ -473,7 +473,7 @@ export function buildAddOp(
     id: nanoid(),
     op: "set_period_class", date, period,
     class: newClass,
-    subject: subject ?? undefined,
+    subject,
     reason: reason || undefined,
   };
 }
@@ -497,7 +497,7 @@ export function buildMoveOps(
 ): OverrideOp[] {
   return [
     { id: nanoid(), op: "clear_period_class", date: srcDate, period: srcPeriod, target_class: srcClass, reason: reason || undefined },
-    { id: nanoid(), op: "set_period_class", date: dstDate, period: dstPeriod, class: srcClass, subject: srcSubject ?? undefined, target_class: dstClass, reason: reason || undefined },
+    { id: nanoid(), op: "set_period_class", date: dstDate, period: dstPeriod, class: srcClass, subject: srcSubject ?? null, target_class: dstClass, reason: reason || undefined },
   ];
 }
 

@@ -39,6 +39,9 @@ import { Switch } from "@/components/ui/switch";
 import { PeriodTimesDialog, PeriodTimesDialogStandalone } from "@/components/PeriodTimesDialog";
 import { generateBaseEntries, createNewTimetableFile, SemesterMeta, TimetableMode, SemesterSystem, SubjectDef, HolidayEntry } from "@/lib/timetableFile";
 import type { OverrideOp } from "@/lib/timetable";
+import { AiReadingPanel } from "@/components/AiReadingPanel";
+import { ReadingPreview } from "@/components/ReadingPreview";
+import { mergePeriodReading, readPeriodTimes, readWeekdays, readingPrompt } from "@/lib/aiReading";
 import { generateTimetableTemplate, generateTimetablePrompt, generateHomeroomTimetablePrompt, generatePeriodTimesTemplate, generatePeriodTimesPrompt, copyToClipboard } from "@/lib/llmImport";
 import Holidays from "date-holidays";
 import { useTimetable } from "@/contexts/TimetableContext";
@@ -235,6 +238,15 @@ function StepIndicator({ current, total, isHomeroom, isSubjectTeacher }: { curre
 }
 
 export function NewFileWizard({ open, onClose }: Props) {
+  const [creation, setCreation] = useState(0);
+  const finish = () => {
+    onClose();
+    setCreation(previous => previous + 1);
+  };
+  return <NewFileWizardForm key={creation} open={open} onClose={onClose} onCreated={finish} />;
+}
+
+function NewFileWizardForm({ open, onClose, onCreated }: Props & { onCreated: () => void }) {
   const { loadTimetableFile, goToDate } = useTimetable();
   const { t, language } = useLanguage();
   const wf = (key: TranslationKey, vars: Record<string, string | number> = {}) => wfmt(t, key, vars);
@@ -589,60 +601,13 @@ export function NewFileWizard({ open, onClose }: Props) {
     setWizardPeriodLLMError(null);
     try {
       const parsed = JSON.parse(wizardPeriodLLMJson);
-      const PERIODS_LIST = [1, 2, 3, 4, 5, 6];
-      const isValidTime = (s: string) => /^\d{2}:\d{2}$/.test(s) && s !== 'HH:MM';
-
-      if (parsed.mode === 'by_day' && parsed.by_day) {
-        // 曜日別モード
-        const dayKeys = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as const;
-        const newByDay: Record<string, Record<number, { start: string; end: string }>> = {};
-        let hasAny = false;
-        dayKeys.forEach(dk => {
-          const dayData = parsed.by_day[dk];
-          if (!dayData) return;
-          const dayTimes: Record<number, { start: string; end: string }> = {};
-          PERIODS_LIST.forEach(p => {
-            const t = dayData[p] ?? dayData[String(p)];
-            if (t && isValidTime(t.start) && isValidTime(t.end)) {
-              dayTimes[p] = { start: t.start, end: t.end };
-              hasAny = true;
-            }
-          });
-          if (Object.keys(dayTimes).length > 0) newByDay[dk] = dayTimes;
-        });
-        if (!hasAny) {
-          setWizardPeriodLLMError(t("wiz.invalidTimeData"));
-          return;
-        }
-        setWizardPeriodTimesByDay(newByDay);
-        // sharedもあれば設定
-        if (parsed.shared) {
-          const sharedTimes: Record<number, { start: string; end: string }> = {};
-          PERIODS_LIST.forEach(p => {
-            const t = parsed.shared[p] ?? parsed.shared[String(p)];
-            if (t && isValidTime(t.start) && isValidTime(t.end)) sharedTimes[p] = { start: t.start, end: t.end };
-          });
-          if (Object.keys(sharedTimes).length > 0) setWizardPeriodTimes(sharedTimes);
-        }
-      } else {
-        // sharedモード
-        const src = parsed.shared ?? parsed;
-        const newTimes: Record<number, { start: string; end: string }> = {};
-        PERIODS_LIST.forEach(p => {
-          const t = src[p] ?? src[String(p)];
-          if (t && isValidTime(t.start) && isValidTime(t.end)) newTimes[p] = { start: t.start, end: t.end };
-        });
-        if (Object.keys(newTimes).length === 0) {
-          setWizardPeriodLLMError(t("wiz.invalidTimeData"));
-          return;
-        }
-        setWizardPeriodTimes(newTimes);
-        setWizardPeriodTimesByDay(undefined);
-      }
+      const times = mergePeriodReading({periodTimes:wizardPeriodTimes, periodTimesByDay:wizardPeriodTimesByDay}, readPeriodTimes(parsed));
+      setWizardPeriodTimes(times.periodTimes);
+      setWizardPeriodTimesByDay(times.periodTimesByDay);
       setWizardPeriodLLMJson('');
       setShowWizardPeriodLLM(false);
-    } catch {
-      setWizardPeriodLLMError(t("wiz.jsonParseFail"));
+    } catch (err) {
+      setWizardPeriodLLMError(err instanceof Error ? err.message : t("wiz.jsonParseFail"));
     }
   };
 
@@ -669,53 +634,32 @@ export function NewFileWizard({ open, onClose }: Props) {
     setWizardLLMError(null);
     try {
       const parsed = JSON.parse(wizardLLMJson);
-      if (!parsed.weekdays || typeof parsed.weekdays !== 'object') {
-        setWizardLLMError(t("wiz.noWeekdaysField"));
-        return;
+      const grid = readWeekdays(parsed.weekdays, isHomeroomMode ? undefined : allClasses);
+      if (Object.keys(grid).some(day => !WEEKDAYS.some(d => d.key === day))) {
+        throw new Error(language === "ja" ? "基本時間割の作成では月曜～金曜を指定してください。" : "Choose Monday to Friday in the setup grid.");
       }
-      const dayMap: Record<string, string> = { Mon: 'Mon', Tue: 'Tue', Wed: 'Wed', Thu: 'Thu', Fri: 'Fri', Sat: 'Sat', Sun: 'Sun' };
       if (isHomeroomMode) {
-        // 学級担任モード: weekdaysの各コマに値があればONにする
-        const newSlots: Record<string, Record<number, boolean>> = {};
-        const newSubjectSchedule: Record<string, Record<number, string | null>> = {};
-        WEEKDAYS.forEach(d => {
-          newSlots[d.key] = {};
-          newSubjectSchedule[d.key] = {};
-          PERIODS.forEach(p => {
-            const val = parsed.weekdays[dayMap[d.key]]?.[p] ?? null;
-            if (val !== null && val !== '') {
-              // 値がクラス名か教科名か判定: クラスリストに含まれれば授業オン
-              newSlots[d.key][p] = true;
-              // 教科名らしければsubjectScheduleに設定
-              if (!allClasses.includes(val)) {
-                newSubjectSchedule[d.key][p] = val;
-              } else {
-                newSubjectSchedule[d.key][p] = null;
-              }
-            } else {
-              newSlots[d.key][p] = false;
-              newSubjectSchedule[d.key][p] = null;
-            }
-          });
+        setHomeroomSlots(prev => {
+          const next = {...prev};
+          for (const [day, slots] of Object.entries(grid)) next[day] = {...prev[day], ...Object.fromEntries(Object.keys(slots).map(p=>[p,true]))};
+          return next;
         });
-        setHomeroomSlots(newSlots);
-        setSubjectSchedule(newSubjectSchedule);
+        setSubjectSchedule(prev => {
+          const next = {...prev};
+          for (const [day, slots] of Object.entries(grid)) next[day] = {...prev[day], ...slots};
+          return next;
+        });
       } else {
-        // 教科担任モード: weekdaysの各コマにクラス名を設定
-        const newSchedule: Record<string, Record<number, string | null>> = {};
-        WEEKDAYS.forEach(d => {
-          newSchedule[d.key] = {};
-          PERIODS.forEach(p => {
-            const val = parsed.weekdays[dayMap[d.key]]?.[p] ?? null;
-            newSchedule[d.key][p] = (val && allClasses.includes(val)) ? val : null;
-          });
+        setBaseSchedule(prev => {
+          const next = {...prev};
+          for (const [day, slots] of Object.entries(grid)) next[day] = {...prev[day], ...slots};
+          return next;
         });
-        setBaseSchedule(newSchedule);
       }
       setWizardLLMJson('');
       setShowWizardLLM(false);
-    } catch {
-      setWizardLLMError(t("wiz.jsonParseFail"));
+    } catch (err) {
+      setWizardLLMError(err instanceof Error ? err.message : t("wiz.jsonParseFail"));
     }
   };
 
@@ -957,7 +901,7 @@ export function NewFileWizard({ open, onClose }: Props) {
       if (startDate) {
         goToDate(new Date(startDate));
       }
-      handleClose();
+      onCreated();
     } finally {
       setLoading(false);
     }
@@ -972,7 +916,7 @@ export function NewFileWizard({ open, onClose }: Props) {
       file.ops = clearOps;
       await loadTimetableFile(file);
       if (sd) goToDate(new Date(sd));
-      handleClose();
+      onCreated();
     } finally {
       setLoading(false);
       setPendingCreateData(null);
@@ -988,7 +932,7 @@ export function NewFileWizard({ open, onClose }: Props) {
       const { file, startDate: sd } = pendingCreateData;
       await loadTimetableFile(file);
       if (sd) goToDate(new Date(sd));
-      handleClose();
+      onCreated();
     } finally {
       setLoading(false);
       setPendingCreateData(null);
@@ -1483,9 +1427,10 @@ export function NewFileWizard({ open, onClose }: Props) {
                       <X size={14} />
                     </button>
                   </div>
-                  <p className="text-xs text-blue-700 dark:text-blue-400">
-                    {t("wiz.llmStepsPeriodTimes")}
-                  </p>
+                  <AiReadingPanel mode="period_times" onStart={()=>{setWizardPeriodLLMJson(""); setWizardPeriodLLMError(null);}} prompt={readingPrompt("period_times", wizardSemesterMeta, isHomeroomMode)}
+                    onRead={json=>{setWizardPeriodLLMJson(json); setWizardPeriodLLMError(null);}} />
+                  <ReadingPreview mode="period_times" json={wizardPeriodLLMJson}/>
+                  <details className="text-xs"><summary className="cursor-pointer">{language === "ja" ? "ほかのAIで使う・JSONを編集" : "Use another AI or edit JSON"}</summary>
                   <div className="flex gap-2 flex-wrap">
                     <Button
                       size="sm"
@@ -1514,7 +1459,8 @@ export function NewFileWizard({ open, onClose }: Props) {
                       onChange={e => { setWizardPeriodLLMJson(e.target.value); setWizardPeriodLLMError(null); }}
                       placeholder='{"mode": "shared", "shared": {"1": {"start": "08:50", "end": "09:35"}, ...}}'
                     />
-                    {wizardPeriodLLMError && <p className="text-xs text-red-500">{wizardPeriodLLMError}</p>}
+                    </div></details><div className="space-y-1.5">
+                  {wizardPeriodLLMError && <p className="text-xs text-red-500">{wizardPeriodLLMError}</p>}
                     <Button
                       size="sm"
                       className="gap-1.5 text-xs h-8 w-full"
@@ -1589,15 +1535,11 @@ export function NewFileWizard({ open, onClose }: Props) {
                     <X size={14} />
                   </button>
                 </div>
-                <p className="text-xs text-blue-700 dark:text-blue-400">
-                  {t("wiz.llmStepsTimetable")}
-                </p>
-                {isHomeroomMode && (
-                  <p className="text-xs text-blue-600 dark:text-blue-400 bg-blue-100 dark:bg-blue-900/30 rounded px-2 py-1">
-                    {t("wiz.homeroomModeHint")}
-                  </p>
-                )}
-                <div className="flex gap-2 flex-wrap">
+                <AiReadingPanel mode="timetable" onStart={()=>{setWizardLLMJson(""); setWizardLLMError(null);}} prompt={readingPrompt("timetable", wizardSemesterMeta, isHomeroomMode)}
+                    onRead={json=>{setWizardLLMJson(json); setWizardLLMError(null);}} />
+                  <ReadingPreview mode="timetable" json={wizardLLMJson}/>
+                  <details className="text-xs"><summary className="cursor-pointer">{language === "ja" ? "ほかのAIで使う・JSONを編集" : "Use another AI or edit JSON"}</summary>
+                  <div className="flex gap-2 flex-wrap">
                   <Button
                     size="sm"
                     variant="outline"
@@ -1627,6 +1569,7 @@ export function NewFileWizard({ open, onClose }: Props) {
                       ? '{"weekdays": {"Mon": {"1": "国語", "2": "算数", ...}, ...}}'
                       : '{"weekdays": {"Mon": {"1": "4年1組", ...}, ...}}'}
                   />
+                  </div></details><div className="space-y-1.5">
                   {wizardLLMError && <p className="text-xs text-red-500">{wizardLLMError}</p>}
                   <Button
                     size="sm"
@@ -2193,13 +2136,11 @@ export function NewFileWizard({ open, onClose }: Props) {
                     <X size={14} />
                   </button>
                 </div>
-                <p className="text-xs text-blue-700 dark:text-blue-400">
-                  {t("wiz.llmStepsTimetable")}
-                </p>
-                <p className="text-xs text-blue-600 dark:text-blue-400 bg-blue-100 dark:bg-blue-900/30 rounded px-2 py-1">
-                  {t("wiz.homeroomJsonHint")}
-                </p>
-                <div className="flex gap-2 flex-wrap">
+                <AiReadingPanel mode="timetable" onStart={()=>{setWizardLLMJson(""); setWizardLLMError(null);}} prompt={readingPrompt("timetable", wizardSemesterMeta, isHomeroomMode)}
+                    onRead={json=>{setWizardLLMJson(json); setWizardLLMError(null);}} />
+                  <ReadingPreview mode="timetable" json={wizardLLMJson}/>
+                  <details className="text-xs"><summary className="cursor-pointer">{language === "ja" ? "ほかのAIで使う・JSONを編集" : "Use another AI or edit JSON"}</summary>
+                  <div className="flex gap-2 flex-wrap">
                   <Button
                     size="sm"
                     variant="outline"
@@ -2227,6 +2168,7 @@ export function NewFileWizard({ open, onClose }: Props) {
                     onChange={e => { setWizardLLMJson(e.target.value); setWizardLLMError(null); }}
                     placeholder='{"weekdays": {"Mon": {"1": "国語", "2": "算数", ...}, ...}}'
                   />
+                  </div></details><div className="space-y-1.5">
                   {wizardLLMError && <p className="text-xs text-red-500">{wizardLLMError}</p>}
                   <Button
                     size="sm"

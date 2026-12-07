@@ -24,7 +24,15 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install
+      - run: pnpm check
+      - run: pnpm exec vitest run
+      - run: pnpm exec vitest run --root . server/__tests__
+      - run: python3 -m unittest discover -s scripts/tests -v
       - run: pnpm run build
+        env:
+          VITE_BASE_URL: /timetable-web/
+      - run: node scripts/verify-release.mjs dist/public
+      - run: bash scripts/build-guest.sh
         env:
           VITE_BASE_URL: /timetable-web/
       - uses: actions/upload-pages-artifact@v3

@@ -544,13 +544,13 @@ function PeriodTimesInner({ initialTimes, initialByDay, hasSaturday, hasSunday, 
 // ─── 通常版（TimetableContext依存） ──────────────────────────────
 
 export function PeriodTimesDialog({ open, onOpenChange }: PeriodTimesDialogProps) {
-  const { semester, updateSettings } = useTimetable();
+  const { semester, updatePeriodTimes } = useTimetable();
   const { t } = useLanguage();
   const [showLLMDialog, setShowLLMDialog] = useState(false);
 
   const handleSave = (times: PeriodTimeMap | undefined, byDay: PeriodTimeByDayMap | undefined) => {
     if (!semester) return;
-    updateSettings({ ...semester, periodTimes: times, periodTimesByDay: byDay });
+    updatePeriodTimes({ periodTimes: times, periodTimesByDay: byDay });
     onOpenChange(false);
   };
 

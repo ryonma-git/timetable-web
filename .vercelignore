@@ -1,0 +1,18 @@
+# The release is normally uploaded with --prebuilt. Limit alternate source builds too.
+.git/
+.sync-data/
+.claude/
+.manus-logs/
+sources/
+verification/
+docs/
+timetable-web/
+dist/
+**/.env*
+**/*.bak
+**/*.xlsx
+**/*.zip
+**/*.pdf
+**/.DS_Store
+client/public/__pubtest__/
+client/public/templates/teaching/packages/

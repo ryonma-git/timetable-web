@@ -1,28 +1,14 @@
-// Design: Swiss Grid × Japanese Functional Design
-// DriveBackupDialog: マイドライブのバックアップ一覧を表示し、選択したファイルを復元するダイアログ
-
-import { useState, useEffect, useCallback } from "react";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { HardDrive, Loader2, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { Loader2, HardDrive, RefreshCw, RotateCcw, AlertCircle, CheckCircle2, FileText, Trash2 } from "lucide-react";
-import { listBackupFiles, downloadFromDrive, deleteDriveFile, isTokenValid } from "@/lib/googleDrive";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useGoogleDrive } from "@/contexts/GoogleDriveContext";
-import { useTimetable } from "@/contexts/TimetableContext";
-import type { TimetableFile } from "@/lib/timetableFile";
 import { useLanguage } from "@/contexts/LanguageContext";
-import type { TranslationKey } from "@/contexts/LanguageContext";
-
-function wfb(t: (k: TranslationKey) => string, key: TranslationKey, vars: Record<string, string | number>): string {
-  let s = t(key);
-  for (const [k, v] of Object.entries(vars)) s = s.split(`{${k}}`).join(String(v));
-  return s;
-}
-
-interface BackupFile {
-  id: string;
-  name: string;
-  modifiedTime: string;
-}
+import { useTimetable } from "@/contexts/TimetableContext";
+import { ACCOUNT_SITE, disconnectGoogleService, inTimetableWebView, startGoogleAccountLogin, usesAccountSync } from "@/lib/googleAccount";
+import { deleteDriveFile, downloadFromDrive, listRestorableDriveBackups, type RestorableDriveBackup } from "@/lib/googleDrive";
+import { deserializeTimetableFile } from "@/lib/timetableFile";
 
 interface Props {
   open: boolean;
@@ -30,224 +16,187 @@ interface Props {
 }
 
 export function DriveBackupDialog({ open, onClose }: Props) {
-  const { isLoggedIn, login } = useGoogleDrive();
-  const { loadTimetableFile } = useTimetable();
-  const { t } = useLanguage();
+  const { accountStatus, isLoggedIn, isRestoringLogin, login } = useGoogleDrive();
+  const { language } = useLanguage();
+  const ja = language === "ja";
+  const account = accountStatus?.account;
+  const connected = usesAccountSync(accountStatus) ? account?.driveLinked : isLoggedIn;
+  const includeSnapshots = account?.driveAppDataLinked !== false;
 
-  const [files, setFiles] = useState<BackupFile[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [restoring, setRestoring] = useState<string | null>(null); // fileId being restored
-  const [restored, setRestored] = useState<string | null>(null);   // fileId just restored
-  const [confirmRestore, setConfirmRestore] = useState<BackupFile | null>(null);
-  const [deleting, setDeleting] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<BackupFile | null>(null);
+  return <Dialog open={open} onOpenChange={v => !v && onClose()}>
+    <DialogContent className="w-[95vw] max-w-lg max-h-[90dvh] overflow-y-auto">
+      <DialogHeader><DialogTitle className="flex items-center gap-2">
+        <HardDrive size={18} />{ja ? "Google ドライブのバックアップ" : "Google Drive backups"}
+      </DialogTitle></DialogHeader>
+      {inTimetableWebView() ? <div className="space-y-2 text-sm">
+        <p>{ja ? "時間割をファイルに保存し、ブラウザー版で開いてバックアップしてください。" : "Save your timetable to a file and open it in the browser version to make a backup."}</p>
+        <a className="underline" href={(accountStatus?.configured ? location.origin : ACCOUNT_SITE) + "/?open=system-browser"} target="_blank" rel="noopener">
+          {ja ? "ブラウザー版を開く" : "Open the browser version"}
+        </a>
+      </div> : connected ? <BackupCopies key={(account?.id ?? "legacy") + includeSnapshots} includeSnapshots={includeSnapshots} /> : isRestoringLogin ? (
+        <p role="status" className="text-sm">{ja ? "Google ドライブの接続を確認中…" : "Checking the connection to Google Drive…"}</p>
+      ) : usesAccountSync(accountStatus) && !accountStatus?.configured ? (
+        <p role="status" className="text-sm">{ja ? "Google ドライブに接続できません。通信環境を確認してページを再読み込みしてください。" : "Google Drive is unavailable. Check your connection and reload the page."}</p>
+      ) : <div className="space-y-3">
+        <p className="text-sm">{ja ? "Google ドライブに時間割の控えを保存したり、以前の控えを復元したりできます。" : "Save a copy of your timetable in Google Drive, or restore a previous backup."}</p>
+        <Button onClick={accountStatus?.configured ? () => startGoogleAccountLogin("drive", "my-drive") : login}>{ja ? "Google ドライブを許可" : "Allow Google Drive access"}</Button>
+      </div>}
+    </DialogContent>
+  </Dialog>;
+}
 
-  const fetchFiles = useCallback(async () => {
-    if (!isLoggedIn || !isTokenValid()) return;
+type FileAction = { id: string; kind: "restore" | "delete" };
+function BackupCopies({ includeSnapshots }: { includeSnapshots: boolean }) {
+  const { accountStatus, backupToMyDrive, login, silentRestoreFailed } = useGoogleDrive();
+  const { currentSnapshot, allOps, activeSemesterIndex, loadTimetableFile } = useTimetable();
+  const { t, language } = useLanguage();
+  const ja = language === "ja";
+  const [files, setFiles] = useState<RestorableDriveBackup[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [incomplete, setIncomplete] = useState(false);
+  const [listError, setListError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState<FileAction | null>(null);
+  const mounted = useRef(false);
+  const request = useRef(0);
+
+  const refresh = useCallback(async () => {
+    const generation = ++request.current;
     setLoading(true);
-    setError(null);
+    setListError("");
     try {
-      const result = await listBackupFiles();
-      setFiles(result);
+      const result = await listRestorableDriveBackups(includeSnapshots);
+      if (request.current !== generation) return;
+      setFiles(result.files);
+      setIncomplete(result.incomplete);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "一覧の取得に失敗しました");
+      if (request.current !== generation) return;
+      setFiles([]);
+      setIncomplete(false);
+      setListError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (request.current === generation) setLoading(false);
     }
-  }, [isLoggedIn]);
+  }, [includeSnapshots]);
 
   useEffect(() => {
-    if (open && isLoggedIn) {
-      fetchFiles();
-    }
-  }, [open, isLoggedIn, fetchFiles]);
+    mounted.current = true;
+    void refresh();
+    return () => { mounted.current = false; request.current++; };
+  }, [refresh]);
 
-  const handleRestore = useCallback(async (file: BackupFile) => {
-    setConfirmRestore(null);
-    setRestoring(file.id);
-    setError(null);
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setMessage("");
+    setActionError("");
+    setConfirm(null);
     try {
-      const content = await downloadFromDrive(file.id);
-      const parsed = JSON.parse(content) as TimetableFile;
-      await loadTimetableFile(parsed);
-      setRestored(file.id);
+      await action();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "復元に失敗しました");
+      if (mounted.current) setActionError(e instanceof Error ? e.message : String(e));
     } finally {
-      setRestoring(null);
+      if (mounted.current) setBusy(false);
     }
-  }, [loadTimetableFile]);
+  }
 
-  const formatDate = (iso: string) => {
-    try {
-      const d = new Date(iso);
-      return d.toLocaleString("ja-JP", {
-        year: "numeric", month: "2-digit", day: "2-digit",
-        hour: "2-digit", minute: "2-digit",
-      });
-    } catch {
-      return iso;
-    }
+  function saveCopy() {
+    if (!currentSnapshot) return;
+    void run(async () => {
+      const result = await backupToMyDrive(currentSnapshot, allOps, activeSemesterIndex);
+      if (!mounted.current) return;
+      if (!result) throw new Error(t("toast.backupFailed"));
+      setMessage(ja ? result.fileName + " を保存しました。" : "Saved " + result.fileName);
+      await refresh();
+    });
+  }
+
+  function actOnFile(file: RestorableDriveBackup, kind: FileAction["kind"]) {
+    void run(async () => {
+      if (kind === "delete") {
+        await deleteDriveFile(file.id);
+        if (!mounted.current) return;
+        setFiles(prev => prev.filter(item => item.id !== file.id));
+        setMessage(ja ? "バックアップを削除しました。" : "Backup deleted.");
+        return;
+      }
+      const raw = await downloadFromDrive(file.id, file.source);
+      if (!mounted.current) return;
+      const { file: timetable, warnings } = deserializeTimetableFile(raw);
+      await loadTimetableFile(timetable, file.name);
+      warnings.forEach(w => toast.warning(w));
+      setMessage(ja ? timetable.meta.title + " を復元しました。" : "Restored " + timetable.meta.title);
+    });
+  }
+
+  const renderFile = (file: RestorableDriveBackup) => {
+    const pending = confirm?.id === file.id ? confirm.kind : null;
+    return <div key={file.id} className="space-y-2 rounded border px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <p className="break-all text-sm font-medium">{file.source === "snapshot" ? (ja ? "以前の自動バックアップ" : "Previous automatic backup") : file.name}</p>
+          <p className="text-xs text-muted-foreground">{new Date(file.modifiedTime).toLocaleString(ja ? "ja-JP" : "en", { dateStyle: "medium", timeStyle: "short" })}</p>
+        </div>
+        <Button variant="outline" size="sm" disabled={busy || loading} onClick={() => setConfirm({ id: file.id, kind: "restore" })}>
+          <RotateCcw size={13} />{t("backup.restoreBtn")}
+        </Button>
+        <Button variant="ghost" size="icon" disabled={busy || loading} aria-label={t("backup.deleteTip") + " " + file.name}
+          onClick={() => setConfirm({ id: file.id, kind: "delete" })}><Trash2 size={14} /></Button>
+      </div>
+      {pending && <div className="space-y-2 border-t pt-2">
+        <p className="text-sm">{pending === "delete"
+          ? (ja ? "このバックアップを Google ドライブから削除しますか？" : "Delete this backup from Google Drive?")
+          : currentSnapshot ? t("backup.confirmRestore") : (ja ? "このバックアップを開きますか？" : "Open this backup?")}</p>
+        <div className="flex gap-2">
+          <Button size="sm" variant={pending === "delete" ? "destructive" : "default"} disabled={busy} onClick={() => actOnFile(file, pending)}>
+            {pending === "delete" ? t("backup.deleteBtn") : t("backup.doRestore")}
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => setConfirm(null)}>{t("backup.cancelBtn")}</Button>
+        </div>
+      </div>}
+    </div>;
   };
 
-  const handleDelete = async (file: BackupFile) => {
-    setDeleting(file.id);
-    setConfirmDelete(null);
-    try {
-      await deleteDriveFile(file.id);
-      setFiles(prev => prev.filter(f => f.id !== file.id));
-    } catch (e) {
-      alert("削除に失敗しました: " + (e instanceof Error ? e.message : String(e)));
-    } finally {
-      setDeleting(null);
-    }
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={v => !v && onClose()}>
-      <DialogContent className="max-w-lg w-[95vw] flex flex-col gap-0 p-0">
-        <DialogHeader className="px-5 pt-4 pb-3 border-b border-border shrink-0">
-          <DialogTitle className="text-base font-bold flex items-center gap-2">
-            <HardDrive size={15} className="text-amber-400" />
-            {t("backup.dialogTitle")}
-          </DialogTitle>
-        </DialogHeader>
-
-        <div className="px-5 py-4 flex-1 overflow-y-auto max-h-[60vh]">
-          {!isLoggedIn ? (
-            <div className="flex flex-col items-center gap-3 py-8 text-center">
-              <p className="text-sm text-muted-foreground">{t("backup.loginHint")}</p>
-              <Button size="sm" onClick={login} className="gap-1.5">{t("backup.loginBtn")}</Button>
-            </div>
-          ) : loading ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-muted-foreground text-sm">
-              <Loader2 size={16} className="animate-spin" />
-              {t("backup.loading")}
-            </div>
-          ) : error ? (
-            <div className="flex flex-col items-center gap-2 py-8 text-center">
-              <AlertCircle size={20} className="text-red-400" />
-              <p className="text-sm text-red-400">{error}</p>
-              <Button size="sm" variant="outline" onClick={fetchFiles} className="gap-1.5 mt-1">
-                <RefreshCw size={13} />
-                {t("backup.retry")}
-              </Button>
-            </div>
-          ) : files.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 py-10 text-center text-muted-foreground">
-              <FileText size={24} className="opacity-40" />
-              <p className="text-sm">{t("backup.noFiles")}</p>
-              <p className="text-xs">{t("backup.noFilesHint")}</p>
-            </div>
-          ) : (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between mb-2">
-                <p className="text-xs text-muted-foreground">{wfb(t, "backup.count", { n: files.length })}</p>
-                <button
-                  onClick={fetchFiles}
-                  className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1"
-                >
-                  <RefreshCw size={11} />
-                  {t("backup.refresh")}
-                </button>
-              </div>
-              {files.map(file => (
-                <div
-                  key={file.id}
-                  className="flex items-center justify-between gap-2 px-3 py-2.5 rounded border border-border bg-muted/20 hover:bg-muted/40 transition-colors"
-                >
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium truncate">{file.name}</p>
-                    <p className="text-xs text-muted-foreground">{formatDate(file.modifiedTime)}</p>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {restored === file.id ? (
-                      <span className="flex items-center gap-1 text-xs text-green-500">
-                        <CheckCircle2 size={12} />
-                        {t("backup.restored")}
-                      </span>
-                    ) : restoring === file.id ? (
-                      <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                        <Loader2 size={12} className="animate-spin" />
-                        {t("backup.restoring")}
-                      </span>
-                    ) : confirmRestore?.id === file.id ? (
-                      <>
-                        <span className="text-xs text-amber-400">{t("backup.confirmRestore")}</span>
-                        <Button
-                          size="sm"
-                          variant="destructive"
-                          onClick={() => handleRestore(file)}
-                          className="h-6 text-xs px-2"
-                        >
-                          {t("backup.doRestore")}
-                        </Button>
-                        <button
-                          onClick={() => setConfirmRestore(null)}
-                          className="text-xs text-muted-foreground hover:text-foreground underline"
-                        >
-                          {t("backup.cancelBtn")}
-                        </button>
-                      </>
-                    ) : (
-                      <div className="flex items-center gap-1">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => setConfirmRestore(file)}
-                          disabled={!!restoring || !!deleting}
-                          className="h-6 text-xs px-2 gap-1"
-                        >
-                          <RotateCcw size={11} />
-                          {t("backup.restoreBtn")}
-                        </Button>
-                        {confirmDelete?.id === file.id ? (
-                          <>
-                            <span className="text-xs text-red-400">{t("backup.confirmDelete")}</span>
-                            <Button
-                              size="sm"
-                              variant="destructive"
-                              onClick={() => handleDelete(file)}
-                              className="h-6 text-xs px-2"
-                            >
-                              {t("backup.deleteBtn")}
-                            </Button>
-                            <button
-                              onClick={() => setConfirmDelete(null)}
-                              className="text-xs text-muted-foreground hover:text-foreground underline"
-                            >
-                              {t("backup.cancelBtn")}
-                            </button>
-                          </>
-                        ) : deleting === file.id ? (
-                          <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                            <Loader2 size={11} className="animate-spin" />
-                            {t("backup.deleting")}
-                          </span>
-                        ) : (
-                          <button
-                            onClick={() => setConfirmDelete(file)}
-                            disabled={!!restoring || !!deleting}
-                            className="h-6 w-6 flex items-center justify-center text-muted-foreground hover:text-red-400 transition-colors disabled:opacity-40"
-                            title={t("backup.deleteTip")}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="px-5 py-3 border-t border-border bg-background shrink-0 flex justify-end">
-          <Button variant="outline" size="sm" onClick={onClose}>{t("backup.closeBtn")}</Button>
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
+  const account = accountStatus?.account;
+  return <div className="space-y-4">
+    <section className="space-y-2">
+      <p className="text-sm">{ja ? "控えはマイドライブの「時間割管理」フォルダに保存されます。" : "Backups are saved to the 時間割管理 folder in My Drive."}</p>
+      {account && <p className="break-all text-xs text-muted-foreground">{account.email}</p>}
+      {currentSnapshot ? <Button disabled={busy} onClick={saveCopy}>{ja ? "今の時間割をバックアップ" : "Back up this timetable"}</Button>
+        : <p className="text-xs text-muted-foreground">{ja ? "時間割を開くと、新しい控えを保存できます。" : "Open a timetable to save a new backup."}</p>}
+      {busy && <p role="status" className="text-sm">{ja ? "処理中…" : "Working…"}</p>}
+      {message && <p role="status" className="break-all text-sm">{message}</p>}
+      {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
+    </section>
+    <section className="space-y-2 border-t pt-3">
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-semibold">{ja ? "保存したバックアップ" : "Saved backups"}</h3>
+        <Button size="sm" variant="ghost" disabled={busy || loading} onClick={() => { setConfirm(null); void refresh(); }}>
+          <RefreshCw size={12} />{t("backup.refresh")}
+        </Button>
+      </div>
+      {loading && <p role="status" className="flex items-center gap-2 text-sm"><Loader2 size={14} className="animate-spin" />{t("backup.loading")}</p>}
+      {listError && <p role="alert" className="text-sm text-destructive">{listError}</p>}
+      {silentRestoreFailed && <Button size="sm" variant="outline" disabled={busy} onClick={accountStatus?.configured ? () => startGoogleAccountLogin("drive", includeSnapshots ? undefined : "my-drive") : login}>{t("drive.relogin")}</Button>}
+      {incomplete && <p role="alert" className="text-sm">{ja ? "一部の控えを取得できませんでした。「更新」でもう一度確認できます。" : "Some backups could not be loaded. Refresh to try again."}</p>}
+      {!loading && !listError && !incomplete && files.length === 0 && <p className="text-sm text-muted-foreground">{t("backup.noFiles")}</p>}
+      {files[0] && <>{renderFile(files[0])}
+        {files.length > 1 && <details><summary className="cursor-pointer py-1 text-sm">
+          {ja ? "以前のバックアップ（" + (files.length - 1) + "件）" : "Earlier backups (" + (files.length - 1) + ")"}
+        </summary><div className="mt-1 space-y-2">{files.slice(1).map(renderFile)}</div></details>}
+      </>}
+      {!includeSnapshots && <details>
+        <summary className="cursor-pointer text-xs text-muted-foreground">{ja ? "旧版をお使いだった方" : "Used an earlier version?"}</summary>
+        <p className="my-2 text-xs">{ja ? "旧版がアプリ専用領域に保存した控えも探せます。Google の許可画面が開きます。" : "Look for automatic backups in the app’s previous storage area. Google will ask for permission."}</p>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => startGoogleAccountLogin("drive")}>
+          {ja ? "旧版のバックアップを探す" : "Find earlier backups"}
+        </Button>
+      </details>}
+    </section>
+    {account?.driveLinked && <button type="button" disabled={busy} className="text-xs text-muted-foreground underline"
+      onClick={() => void run(() => disconnectGoogleService(account.id, "drive"))}>
+      {ja ? "この端末のDrive連携を解除" : "Disconnect Drive on this device"}
+    </button>}
+  </div>;
 }

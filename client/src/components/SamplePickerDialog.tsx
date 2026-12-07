@@ -1,7 +1,7 @@
 // SamplePickerDialog.tsx
 // Design: Swiss Grid × Japanese Functional Design
 // サンプルデータ選択ダイアログ（3種類のモードのデモデータを提供）
-// 通年度サンプル：年度のみ現在年に置き換え、今日の属する学期に自動ジャンプ
+// 現在年度の架空サンプルを生成し、現在または次の学期を表示する
 
 import { useState } from "react";
 import {
@@ -15,20 +15,18 @@ import { Button } from "@/components/ui/button";
 import { BookOpen, Music, FlaskConical, Loader2, RefreshCw, Languages } from "lucide-react";
 import { toast } from "sonner";
 import { useTimetable } from "@/contexts/TimetableContext";
-import { deserializeTimetableFile } from "@/lib/timetableFile";
-import type { TimetableFile } from "@/lib/timetableFile";
+import { createSyntheticSample, getSampleFiscalYear, type SampleKind } from "@/lib/sampleTimetable";
 import { useLanguage } from "@/contexts/LanguageContext";
 import type { TranslationKey } from "@/contexts/LanguageContext";
 
 interface SampleDef {
-  id: string;
+  id: SampleKind;
   title: string;
   description: string;
   mode: string;
   modeLabel: string;
   modeColor: string;
   icon: React.ReactNode;
-  filename: string;
   details: string[];
 }
 
@@ -36,22 +34,6 @@ function wf(t: (k: TranslationKey) => string, key: TranslationKey, vars: Record<
   let s = t(key);
   for (const [k, v] of Object.entries(vars)) s = s.split(`{${k}}`).join(String(v));
   return s;
-}
-
-// 現在の年度を取得（4月以降なら当年、1〜3月なら前年）
-function getCurrentFiscalYear(): number {
-  const today = new Date();
-  return today.getMonth() >= 3 ? today.getFullYear() : today.getFullYear() - 1;
-}
-
-// 今日が属する学期の開始日を返す（第1:4〜7月、第2:9〜12月、第3:1〜3月）
-function getCurrentSemesterStart(fiscalYear: number): string {
-  const today = new Date();
-  const m = today.getMonth() + 1; // 1-indexed
-  if (m >= 4 && m <= 7) return `${fiscalYear}-04-07`;
-  if (m >= 9 && m <= 12) return `${fiscalYear}-09-01`;
-  // 1〜3月は第3学期（翌年）
-  return `${fiscalYear + 1}-01-08`;
 }
 
 function getSamples(t: (k: TranslationKey) => string): SampleDef[] {
@@ -64,7 +46,6 @@ function getSamples(t: (k: TranslationKey) => string): SampleDef[] {
       modeLabel: t("sample.modeHomeroom"),
       modeColor: "bg-amber-500/15 text-amber-600 border-amber-200",
       icon: <BookOpen size={20} className="text-amber-500" />,
-      filename: "/samples/sample_homeroom.timetable",
       details: [
         t("sample.homeroom.d1"),
         t("sample.homeroom.d2"),
@@ -80,7 +61,6 @@ function getSamples(t: (k: TranslationKey) => string): SampleDef[] {
       modeLabel: t("sample.modeSingle"),
       modeColor: "bg-blue-500/15 text-blue-600 border-blue-200",
       icon: <FlaskConical size={20} className="text-blue-500" />,
-      filename: "/samples/sample_single.timetable",
       details: [
         t("sample.single.d1"),
         t("sample.single.d2"),
@@ -96,7 +76,6 @@ function getSamples(t: (k: TranslationKey) => string): SampleDef[] {
       modeLabel: t("sample.modeMulti"),
       modeColor: "bg-purple-500/15 text-purple-600 border-purple-200",
       icon: <Music size={20} className="text-purple-500" />,
-      filename: "/samples/sample_multi.timetable",
       details: [
         t("sample.multi.d1"),
         t("sample.multi.d2"),
@@ -112,7 +91,6 @@ function getSamples(t: (k: TranslationKey) => string): SampleDef[] {
       modeLabel: t("sample.modeMulti"),
       modeColor: "bg-indigo-500/15 text-indigo-600 border-indigo-200",
       icon: <Languages size={20} className="text-indigo-500" />,
-      filename: "/samples/sample_senka.timetable",
       details: [
         t("sample.senka.d1"),
         t("sample.senka.d2"),
@@ -128,7 +106,6 @@ function getSamples(t: (k: TranslationKey) => string): SampleDef[] {
       modeLabel: t("sample.modeSingle"),
       modeColor: "bg-green-500/15 text-green-600 border-green-200",
       icon: <RefreshCw size={20} className="text-green-500" />,
-      filename: "/samples/sample_ab.timetable",
       details: [
         t("sample.abWeek.d1"),
         t("sample.single.d2"),
@@ -146,7 +123,7 @@ interface Props {
 }
 
 export function SamplePickerDialog({ open, onClose }: Props) {
-  const { loadTimetableFile, goToDate } = useTimetable();
+  const { loadTimetableFile } = useTimetable();
   const { t } = useLanguage();
   const [loading, setLoading] = useState<string | null>(null);
   const SAMPLES = getSamples(t);
@@ -154,23 +131,9 @@ export function SamplePickerDialog({ open, onClose }: Props) {
   const handleLoad = async (sample: SampleDef) => {
     setLoading(sample.id);
     try {
-      // サブパス配信(/timetable-web/)対応: BASE_URLを前置（絶対パスのままだと404になる）
-      const url = import.meta.env.BASE_URL.replace(/\/$/, "") + sample.filename;
-      const res = await fetch(url, { cache: "no-cache" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const text = await res.text();
-      const result = deserializeTimetableFile(text);
-
-      // 年度のみ現在年度に置き換え（日付はそのまま、年だけ差し替え）
-      const fiscalYear = getCurrentFiscalYear();
-      const file = shiftFiscalYear(result.file, fiscalYear);
-
+      // No network fetch or operational data is needed to try the app.
+      const file = createSyntheticSample(sample.id);
       await loadTimetableFile(file);
-      result.warnings.forEach(w => toast.warning(w));
-
-      // 今日が属する学期の開始日にジャンプ
-      const jumpDate = getCurrentSemesterStart(fiscalYear);
-      goToDate(new Date(jumpDate + "T00:00:00"));
 
       toast.success(wf(t, "sample.toastDone", { title: sample.title }));
       onClose();
@@ -187,7 +150,7 @@ export function SamplePickerDialog({ open, onClose }: Props) {
         <DialogHeader>
           <DialogTitle>{t("sample.dialogTitle")}</DialogTitle>
           <DialogDescription className="text-xs">
-            {wf(t, "sample.dialogDesc", { y: getCurrentFiscalYear() })}
+            {wf(t, "sample.dialogDesc", { y: getSampleFiscalYear() })}
           </DialogDescription>
         </DialogHeader>
 
@@ -242,61 +205,4 @@ export function SamplePickerDialog({ open, onClose }: Props) {
       </DialogContent>
     </Dialog>
   );
-}
-
-/**
- * サンプルファイルの年度を指定の年度に置き換える。
- * 日付の月日はそのまま、年のみを差し替える。
- * 第1・2学期は fiscalYear 年、第3学期は fiscalYear+1 年になる。
- */
-function shiftFiscalYear(file: TimetableFile, fiscalYear: number): TimetableFile {
-  const sem = file.semester;
-  if (!sem?.startDate) return file;
-
-  // サンプルの年度を検出（startDateの年が4〜12月なら第1/2学期、1〜3月なら第3学期）
-  const sampleStartYear = parseInt(sem.startDate.slice(0, 4), 10);
-  const sampleStartMonth = parseInt(sem.startDate.slice(5, 7), 10);
-  const sampleFiscalYear = sampleStartMonth >= 4 ? sampleStartYear : sampleStartYear - 1;
-
-  if (sampleFiscalYear === fiscalYear) return file; // 既に同じ年度
-
-  const yearDiff = fiscalYear - sampleFiscalYear;
-
-  const shiftDate = (dateStr: string): string => {
-    const year = parseInt(dateStr.slice(0, 4), 10);
-    return `${year + yearDiff}${dateStr.slice(4)}`;
-  };
-
-  const newBase = file.base.map(entry => ({
-    ...entry,
-    date: shiftDate(entry.date),
-  }));
-
-  const newOps = (file.ops ?? []).map(op => ({
-    ...op,
-    date: shiftDate(op.date),
-  }));
-
-  const newSemester = {
-    ...sem,
-    startDate: shiftDate(sem.startDate),
-    endDate: shiftDate(sem.endDate),
-    holidays: (sem.holidays ?? []).map((h: { date: string; name?: string }) => ({
-      ...h,
-      date: shiftDate(h.date),
-    })),
-  };
-
-  const newMeta = {
-    ...file.meta,
-    year: `${fiscalYear}年度`,
-  };
-
-  return {
-    ...file,
-    meta: newMeta,
-    semester: newSemester,
-    base: newBase,
-    ops: newOps,
-  };
 }

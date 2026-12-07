@@ -16,21 +16,31 @@ import {
   type ReactNode,
 } from "react";
 import {
-  GOOGLE_CLIENT_ID,
-  initGoogleAuth,
-  requestAccessToken,
+  selectManagedDriveAccount,
   revokeToken,
+  selectManagedCalendarAccount,
+  initGoogleAuth,
+  prepareLegacyGoogleAuth,
+  requestAccessToken,
+  disconnectDrive,
   isTokenValid,
   getTokenExpiresAt,
+  ensureFreshToken,
+  requireDriveToken,
+  subscribeTokenChanges,
   fetchUserEmail,
   findDriveFile,
   uploadToDrive,
   downloadFromDrive,
   backupToDrive,
   listBackupFiles,
+  DriveConflictError,
 } from "@/lib/googleDrive";
 import { serializeTimetableFile, deserializeTimetableFile } from "@/lib/timetableFile";
+import type { GoogleService } from "@shared/googleServices";
 import { toast } from "sonner";
+import { fetchAccountStatus, inTimetableWebView, usesAccountSync, startGoogleAccountLogin, takeAccountReturnDialog, logoutGoogleAccount, type AccountStatus } from "@/lib/googleAccount";
+import { getSyncConfig, setSyncConfig } from "@/lib/timetableSync";
 import type { TimetableFile } from "@/lib/timetableFile";
 import type { OverrideOp } from "@/lib/timetable";
 
@@ -76,6 +86,10 @@ export interface BackupFile {
 }
 
 export interface GoogleDriveContextValue {
+  accountStatus: AccountStatus | null;
+  signInAccount: () => void;
+  calendarConnected: boolean;
+  loginCalendar: () => void;
   isLoggedIn: boolean;
   /** ページリロード後のサイレントログイン復元中フラグ */
   isRestoringLogin: boolean;
@@ -100,7 +114,7 @@ export interface GoogleDriveContextValue {
   /** 【手動バックアップ】マイドライブ/時間割管理/に日付付きファイルを作成 */
   backupToMyDrive: (file: TimetableFile, allOps: unknown[], activeSemesterIndex?: number) => Promise<{ fileName: string; folderName: string } | null>;
   /** appDataFolderからダウンロードして復元 */
-  loadFromDrive: () => Promise<{ file: TimetableFile; warnings: string[] } | null>;
+  loadFromDrive: (snapshotId?: string) => Promise<{ file: TimetableFile; warnings: string[] } | null>;
   /** バックアップファイル一覧を取得 */
   getBackupFiles: () => Promise<BackupFile[]>;
   /** appDataFolderにファイルがあるか確認 */
@@ -123,8 +137,10 @@ const LOGGED_IN_KEY = "gdrive_logged_in";
 const USER_EMAIL_KEY = "gdrive_user_email";
 
 export function GoogleDriveProvider({ children }: { children: ReactNode }) {
+  const [accountStatus, setAccountStatus] = useState<AccountStatus | null>(null);
+  const accountStatusRef = useRef<AccountStatus | null>(null);
   const [isLoggedIn, setIsLoggedIn] = useState(false);
-  const [isRestoringLogin, setIsRestoringLogin] = useState(() => localStorage.getItem("gdrive_logged_in") === "1");
+  const [isRestoringLogin, setIsRestoringLogin] = useState(true);
   const [silentRestoreFailed, setSilentRestoreFailed] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("idle");
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
@@ -133,160 +149,151 @@ export function GoogleDriveProvider({ children }: { children: ReactNode }) {
   const [lastBackupAt, setLastBackupAt] = useState<Date | null>(null);
   const [backupError, setBackupError] = useState<string | null>(null);
   const gisReadyRef = useRef(false);
-  const [gisReady, setGisReady] = useState(false);
+  const [gisAttempt, setGisAttempt] = useState(0);
   const tokenRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const uploadGenerationRef = useRef(0);
 
-  // Initialize GIS when the script is loaded
+  // GISとサーバー更新が共通のトークン通知を使う。起動・復帰・期限切れ時は
+  // サーバー更新だけを試し、Googleポップアップは明示的なログイン操作で開く。
   useEffect(() => {
-    const tryInit = () => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const gis = (window as any).google as { accounts?: { oauth2?: unknown; id?: unknown } } | undefined;
-      if (!gis?.accounts) return false;
-
-      initGoogleAuth(
-        (token) => {
-          if (token) {
-            // トークンの実期限に合わせて自動更新を予約（失敗しても騒がない:
-            // 期限切れ後の Drive 操作時に driveRequest 側が自動再取得する）
-            if (tokenRefreshTimerRef.current) {
-              clearTimeout(tokenRefreshTimerRef.current);
-            }
-            const msUntilRefresh = Math.max(getTokenExpiresAt() - Date.now(), 60 * 1000);
-            tokenRefreshTimerRef.current = setTimeout(() => {
-              const savedEmail = localStorage.getItem(USER_EMAIL_KEY) ?? undefined;
-              try {
-                requestAccessToken("", savedEmail);
-              } catch {
-                /* 次のDrive操作時に自動再取得される */
-              }
-            }, msUntilRefresh);
-
-            setIsLoggedIn(true);
-            setIsRestoringLogin(false);
-            setSilentRestoreFailed(false);
-            localStorage.setItem(LOGGED_IN_KEY, "1");
-
-            // ログイン成功時にメールを取得・保存（次回のサイレント復元で login_hint に使う）
-            fetchUserEmail(token).then((email) => {
-              if (email) localStorage.setItem(USER_EMAIL_KEY, email);
-            });
-          }
-        },
-        (err) => {
-          console.error("GIS auth error:", err);
-          setSyncError(err);
-        }
-      );
-
-      // Google One Tap は無効化中（Googleのポップアップサービス、不要なため）
-      // 再有効化する場合はこのブロックを復元すること
-
-      gisReadyRef.current = true;
-      setGisReady(true);
-      return true;
-    };
-
-    // Try immediately (script may already be loaded)
-    if (tryInit()) return;
-
-    // Poll until GIS script is ready
-    const interval = setInterval(() => {
-      if (tryInit()) clearInterval(interval);
-    }, 200);
-
-    return () => clearInterval(interval);
-  }, []);
-
-  // Auto-restore login state:
-  //   1) localStorage に有効なトークンがあれば即復元（ネットワーク・GIS不要、Safariでも確実）
-  //   2) なければサイレント再取得を一度だけ試行（Chrome系で成功しやすい）
-  //   3) 失敗しても脅さない — 次の保存・同期時に driveRequest が自動再接続する
-  useEffect(() => {
-    if (!gisReady) return;
-    const wasLoggedIn = localStorage.getItem(LOGGED_IN_KEY) === "1";
-
-    if (isTokenValid()) {
-      // 永続化されたトークンが有効 → 無音で即ログイン状態に
-      setIsLoggedIn(true);
+    let disposed = false;
+    const onTokenChanged = () => {
+      if (disposed) return;
+      if (tokenRefreshTimerRef.current) clearTimeout(tokenRefreshTimerRef.current);
+      const valid = isTokenValid();
+      setIsLoggedIn(valid);
+      if (!valid) return;
       setIsRestoringLogin(false);
       setSilentRestoreFailed(false);
-      // 期限に合わせて自動更新を予約
-      if (tokenRefreshTimerRef.current) clearTimeout(tokenRefreshTimerRef.current);
-      const msUntilRefresh = Math.max(getTokenExpiresAt() - Date.now(), 60 * 1000);
-      tokenRefreshTimerRef.current = setTimeout(() => {
-        const savedEmail = localStorage.getItem(USER_EMAIL_KEY) ?? undefined;
-        try {
-          requestAccessToken("", savedEmail);
-        } catch {
-          /* 次のDrive操作時に自動再取得される */
+      setSyncError(null);
+      localStorage.setItem(LOGGED_IN_KEY, "1");
+      const msUntilRefresh = Math.max(getTokenExpiresAt() - Date.now(), 1000);
+      tokenRefreshTimerRef.current = setTimeout(() => { void restore(); }, msUntilRefresh);
+    };
+    let latestRestore = 0;
+    const restore = async () => {
+      const request = ++latestRestore;
+      const status = await fetchAccountStatus();
+      if (disposed || request !== latestRestore) return;
+      if (status) {
+        const previous = accountStatusRef.current?.account;
+        if (previous && previous.id === status.account?.id && previous.driveAppDataLinked !== status.account.driveAppDataLinked) {
+          revokeToken();
         }
-      }, msUntilRefresh);
-      return;
-    }
-
-    if (wasLoggedIn) {
-      // Silent token refresh — login_hint でアカウントを特定し成功率を上げる
-      setIsRestoringLogin(true);
-      try {
-        const savedEmail = localStorage.getItem(USER_EMAIL_KEY) ?? undefined;
-        requestAccessToken("", savedEmail);
-        setTimeout(() => {
-          if (!isTokenValid()) {
-            setIsRestoringLogin(false);
-            setSilentRestoreFailed(true);
-            // 自動再接続があるため警告ではなく案内に留める
-            toast.info("Googleには次回の保存・同期時に自動で再接続します。", {
-              duration: 5000,
-              action: {
-                label: "今すぐ再接続",
-                onClick: () => requestAccessToken(""),
-              },
-            });
-          } else {
-            setIsRestoringLogin(false);
-          }
-        }, 5000);
-      } catch {
+        accountStatusRef.current = status; setAccountStatus(status);
+        const managed = usesAccountSync(status);
+        selectManagedDriveAccount(managed ? (status.account?.driveLinked ? status.account.id : null) : undefined);
+        selectManagedCalendarAccount(managed ? (status.account?.calendarLinked ? status.account.id : null) : undefined);
+        if (managed && !status.account?.driveLinked) {
+          setIsLoggedIn(false); setIsRestoringLogin(false); setSilentRestoreFailed(false);
+          return;
+        }
+      } else if (usesAccountSync(accountStatusRef.current) || localStorage.getItem("gdrive_token_source") === "account") {
         setIsRestoringLogin(false);
-        // Ignore — user will need to log in manually
+        setSilentRestoreFailed(!isTokenValid());
+        return;
       }
-    } else {
-      setIsRestoringLogin(false);
-    }
-  }, [gisReady]); // runs once when GIS is ready
-
-  // タブ復帰時にトークン期限を確認し、切れていれば静かにサイレント更新を試みる
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState !== "visible") return;
       const wasLoggedIn = localStorage.getItem(LOGGED_IN_KEY) === "1";
-      if (!wasLoggedIn || isTokenValid() || !gisReadyRef.current) return;
-      try {
-        const savedEmail = localStorage.getItem(USER_EMAIL_KEY) ?? undefined;
-        requestAccessToken("", savedEmail);
-      } catch {
-        /* 失敗しても次のDrive操作時に自動再取得 */
+      const ok = await ensureFreshToken();
+      if (disposed || request !== latestRestore) return;
+      setIsRestoringLogin(false);
+      if (ok) onTokenChanged();
+      else {
+        setIsLoggedIn(false);
+        setSilentRestoreFailed(wasLoggedIn);
+        if (wasLoggedIn) setSyncError("Googleへの再接続が必要です。端末内のデータは保持されています。");
       }
     };
+    const resultUrl = new URL(window.location.href);
+    const result = resultUrl.searchParams.get("google_account");
+    if (result) {
+      resultUrl.searchParams.delete("google_account");
+      window.history.replaceState(null, "", resultUrl);
+      const dialog = takeAccountReturnDialog();
+      if (dialog) window.dispatchEvent(new CustomEvent("app:menu", { detail: dialog }));
+      if (result === "connected") toast.success("Googleアカウントに接続しました");
+      else if (result === "cancelled") toast.info("必要な権限が許可されなかったため、Google連携を完了できませんでした。");
+      else toast.error("Googleへの接続を完了できませんでした。再度ログインしてください。");
+    }
+    const unsubscribe = subscribeTokenChanges(onTokenChanged);
+    void restore();
+    const onAccount = (event: StorageEvent) => {
+      if (event.key !== "timetable.account.event") return;
+      try {
+        const result = JSON.parse(event.newValue || "{}").result;
+        if (result === "connected") toast.success("Googleアカウントに接続しました");
+        else if (result === "cancelled" || result === "failed") toast.error("Google連携を完了できませんでした。再度ログインしてください。");
+      } catch { /* A notification only prompts revalidation with the server. */ }
+      void restore();
+    };
+    window.addEventListener("storage", onAccount);
+    window.addEventListener("timetable:google-services", restore);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void restore();
+    };
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    return () => {
+      disposed = true;
+      unsubscribe();
+      window.removeEventListener("storage", onAccount);
+      window.removeEventListener("timetable:google-services", restore);
+      document.removeEventListener("visibilitychange", onVisible);
+      if (tokenRefreshTimerRef.current) clearTimeout(tokenRefreshTimerRef.current);
+    };
   }, []);
 
-  const login = useCallback(() => {
+  useEffect(() => {
+    gisReadyRef.current = false;
+    if (accountStatus?.configured !== false || usesAccountSync(accountStatus) || inTimetableWebView()) return;
+    let disposed = false;
+    void prepareLegacyGoogleAuth().then(() => {
+      if (disposed) return;
+      initGoogleAuth(
+        token => {
+          void fetchUserEmail(token).then(email => {
+            if (email) localStorage.setItem(USER_EMAIL_KEY, email);
+          });
+        },
+        err => {
+          setSyncError(`Googleへの接続に失敗しました: ${err}`);
+          setSilentRestoreFailed(true);
+        }
+      );
+      gisReadyRef.current = true;
+    }).catch(() => { /* A user-initiated login below retries loading the script. */ });
+    return () => { disposed = true; };
+  }, [accountStatus?.configured, gisAttempt]);
+
+  const loginService = useCallback((service: GoogleService) => {
+    if (inTimetableWebView()) {
+      toast.info("「端末間で同期」からブラウザー版を開くと、Google連携を利用できます。");
+      return;
+    }
+    if (accountStatusRef.current?.configured) { startGoogleAccountLogin(service); return; }
+    if (usesAccountSync(accountStatusRef.current)) {
+      toast.error("Googleとの接続を確認できません。オンラインにして、もう一度お試しください。");
+      return;
+    }
     if (!gisReadyRef.current) {
-      setSyncError("Google認証が初期化されていません。ページを再読み込みしてください。");
+      setGisAttempt(attempt => attempt + 1);
+      const message = "Googleのログイン機能の準備中です。ネットワークを確認し、しばらくしてからもう一度押してください。";
+      setSyncError(message);
+      toast.error(message);
       return;
     }
     setSilentRestoreFailed(false);
-    requestAccessToken("consent");
+    try { requestAccessToken("consent"); }
+    catch {
+      const message = "Googleの認証画面を開けませんでした。接続を確認して、もう一度ログインしてください。";
+      setSyncError(message);
+      toast.error(message);
+    }
   }, []);
 
   // アカウント再同意（再認証）— 既ログイン時でも consent 画面を再表示
-  const relogin = useCallback(() => {
-    if (!gisReadyRef.current) return;
-    setSilentRestoreFailed(false);
-    requestAccessToken("consent");
-  }, []);
+  const login = useCallback(() => loginService("drive"), [loginService]);
+  const loginCalendar = useCallback(() => loginService("calendar"), [loginService]);
+  const relogin = login;
 
   // Storage Access API でサードパーティCookieの許可をブラウザに要求
   const requestCookieAccess = useCallback(async (): Promise<boolean> => {
@@ -305,12 +312,22 @@ export function GoogleDriveProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async () => {
+    if (accountStatusRef.current?.configured) {
+      try { await logoutGoogleAccount(); }
+      catch { toast.error("ログアウトできませんでした。接続を確認して再試行してください。"); return; }
+      const status = { ...accountStatusRef.current, account: null };
+      accountStatusRef.current = status; setAccountStatus(status);
+      selectManagedDriveAccount(null);
+      selectManagedCalendarAccount(null);
+      localStorage.setItem("timetable.account.event", JSON.stringify({ result: "logout", id: Date.now() }));
+      if (getSyncConfig().accountId) setSyncConfig({ enabled: false });
+    }
     if (tokenRefreshTimerRef.current) {
       clearTimeout(tokenRefreshTimerRef.current);
       tokenRefreshTimerRef.current = null;
     }
-    revokeToken();
+    disconnectDrive();
     setIsLoggedIn(false);
     setSyncStatus("idle");
     setLastSyncedAt(null);
@@ -324,39 +341,39 @@ export function GoogleDriveProvider({ children }: { children: ReactNode }) {
 
   const syncToDrive = useCallback(
     async (file: TimetableFile, allOps: unknown[], activeSemesterIndex = 0) => {
-      if (!isTokenValid()) {
-        setSyncError("ログインが必要です");
-        return;
-      }
+      const generation = ++uploadGenerationRef.current;
       setSyncStatus("syncing");
       setSyncError(null);
       try {
+        await requireDriveToken();
         const fileWithOps = buildFileWithFreshOps(file, allOps, activeSemesterIndex);
         const content = serializeTimetableFile(fileWithOps);
         await uploadToDrive(content);
-        setSyncStatus("synced");
-        setLastSyncedAt(new Date());
+        if (generation === uploadGenerationRef.current) {
+          setSyncStatus("synced");
+          setLastSyncedAt(new Date());
+        }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        setSyncError(msg);
-        setSyncStatus("error");
+        if (generation === uploadGenerationRef.current) {
+          setSyncError(msg);
+          setSyncStatus(e instanceof DriveConflictError ? "conflict" : "error");
+        }
+        throw e;
       }
     },
     []
   );
 
-  const loadFromDrive = useCallback(async (): Promise<{
+  const loadFromDrive = useCallback(async (snapshotId?: string): Promise<{
     file: TimetableFile;
     warnings: string[];
   } | null> => {
-    if (!isTokenValid()) {
-      setSyncError("ログインが必要です");
-      return null;
-    }
     setSyncStatus("syncing");
     setSyncError(null);
     try {
-      const fileId = await findDriveFile();
+      await requireDriveToken();
+      const fileId = snapshotId ?? await findDriveFile();
       if (!fileId) {
         setSyncStatus("idle");
         return null;
@@ -370,7 +387,7 @@ export function GoogleDriveProvider({ children }: { children: ReactNode }) {
       const msg = e instanceof Error ? e.message : String(e);
       setSyncError(msg);
       setSyncStatus("error");
-      return null;
+      throw e;
     }
   }, []);
 
@@ -381,13 +398,10 @@ export function GoogleDriveProvider({ children }: { children: ReactNode }) {
       allOps: unknown[],
       activeSemesterIndex = 0
     ): Promise<{ fileName: string; folderName: string } | null> => {
-      if (!isTokenValid()) {
-        setBackupError("ログインが必要です");
-        return null;
-      }
       setBackupStatus("backing_up");
       setBackupError(null);
       try {
+        await requireDriveToken();
         const fileWithOps = buildFileWithFreshOps(file, allOps, activeSemesterIndex);
         const content = serializeTimetableFile(fileWithOps);
         const titleHint = file.meta?.title ?? "時間割";
@@ -399,7 +413,7 @@ export function GoogleDriveProvider({ children }: { children: ReactNode }) {
         const msg = e instanceof Error ? e.message : String(e);
         setBackupError(msg);
         setBackupStatus("error");
-        return null;
+        throw e;
       }
     },
     []
@@ -407,23 +421,22 @@ export function GoogleDriveProvider({ children }: { children: ReactNode }) {
 
   // バックアップファイル一覧を取得
   const getBackupFiles = useCallback(async (): Promise<BackupFile[]> => {
-    if (!isTokenValid()) return [];
     return await listBackupFiles();
   }, []);
 
   const hasDriveFile = useCallback(async (): Promise<boolean> => {
-    if (!isTokenValid()) return false;
-    try {
-      const id = await findDriveFile();
-      return !!id;
-    } catch {
-      return false;
-    }
+    await requireDriveToken();
+    const id = await findDriveFile();
+    return !!id;
   }, []);
 
   return (
     <GoogleDriveContext.Provider
       value={{
+        accountStatus,
+        signInAccount: () => startGoogleAccountLogin(),
+        calendarConnected: accountStatus?.configured ? Boolean(accountStatus.account?.calendarLinked) : isLoggedIn,
+        loginCalendar,
         isLoggedIn,
         isRestoringLogin,
         silentRestoreFailed,

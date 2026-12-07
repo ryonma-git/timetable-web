@@ -5,7 +5,7 @@
 # やること:
 #   1. ビルド（dist/ が無ければ作る）
 #   2. LaunchAgent を作成して常駐登録（ログイン時に自動起動）
-#   3. 疎通確認とトークン表示
+#   3. 疎通確認（秘密のトークンは出力しない）
 #
 # 使い方（移行先のMacで、リポジトリを clone した後に実行）:
 #   bash scripts/setup-sync-server.sh
@@ -15,10 +15,10 @@
 
 set -euo pipefail
 
-PORT=3000
+PORT=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --port) PORT="$2"; shift 2 ;;
+    --port) [ $# -ge 2 ] || { echo '--port の値が必要です'; exit 1; }; PORT="$2"; shift 2 ;;
     *) echo "不明な引数: $1"; exit 1 ;;
   esac
 done
@@ -28,7 +28,10 @@ LABEL="com.ryon.timetable-sync"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 echo "▶ リポジトリ: $REPO"
-echo "▶ ポート: $PORT"
+command -v python3 >/dev/null || { echo 'python3 が必要です'; exit 1; }
+if [ -n "$PORT" ] && ! python3 -c 'import sys; p=sys.argv[1]; sys.exit(0 if p.isdecimal() and 1 <= int(p) <= 65535 else 1)' "$PORT"; then
+  echo 'ポートは1〜65535の整数で指定してください'; exit 1
+fi
 
 # --- 1. 依存とビルド ---------------------------------------------------------
 cd "$REPO"
@@ -40,31 +43,10 @@ echo "▶ ビルドします…"
 npm run build
 
 # --- 2. LaunchAgent 登録 -----------------------------------------------------
-mkdir -p "$HOME/Library/LaunchAgents"
-cat > "$PLIST" <<XML
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/bin/bash</string>
-    <string>$REPO/scripts/start-sync-server.sh</string>
-  </array>
-  <key>WorkingDirectory</key><string>$REPO</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-    <key>PORT</key><string>$PORT</string>
-  </dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>/tmp/timetable-sync.log</string>
-  <key>StandardErrorPath</key><string>/tmp/timetable-sync.err</string>
-</dict>
-</plist>
-XML
+SETUP_ARGS=(--plist "$PLIST" --repo "$REPO")
+[ -z "$PORT" ] || SETUP_ARGS+=(--port "$PORT")
+PORT="$(python3 "$REPO/scripts/update-sync-launchagent.py" "${SETUP_ARGS[@]}")"
+echo "▶ ポート: $PORT（既存の環境変数を保全しました）"
 echo "▶ LaunchAgent を登録: $PLIST"
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
@@ -73,7 +55,7 @@ sleep 3
 # --- 3. 疎通確認 -------------------------------------------------------------
 echo ""
 echo "▶ 疎通確認"
-if curl -s --max-time 6 "http://localhost:$PORT/api/sync/health" ; then
+if curl -fsS --max-time 6 "http://localhost:$PORT/api/sync/health" | python3 -c 'import json,sys; value=json.load(sys.stdin); sys.exit(0 if value.get("ok") is True else 1)'; then
   echo ""
 else
   echo "  ✗ 応答なし。/tmp/timetable-sync.err を確認してください"; exit 1
@@ -85,12 +67,13 @@ echo ""
 echo "─────────────────────────────────────────────"
 echo " セットアップ完了"
 echo "─────────────────────────────────────────────"
-[ -n "$SHORT" ] && echo " iPhoneからのURL:  http://$SHORT:$PORT"
-echo " 同期トークン:      $(cat "$REPO/.sync-data/token.txt" 2>/dev/null || echo '(初回アクセス時に生成されます)')"
+[ -n "$SHORT" ] && echo " HTTP疎通確認先:  http://$SHORT:$PORT（PWA・Google連携には正式HTTPSアドレスを使用）"
+echo " 同期認証: アプリの接続設定で確認してください。トークンはログに表示しません。"
 echo ""
 echo " 次の手順:"
-echo "  1. iPhone / Mac で上記URLを開く"
-echo "  2. サイドバー「スマホ連動」→ サーバURLは空欄 → トークンを入力 → 有効化"
+echo "  1. 正式HTTPSアドレスで iPhone / Mac から開く（HTTPS経路は別途設定）"
+echo "  2. 端末共有の設定で、接続先と認証を確認してから同期を有効化"
+echo "  3. サーバー移行時は PUBLIC_HOST・Google認証設定・HTTPS経路も引き継ぐ"
 echo ""
 echo " 運用コマンド:"
 echo "  停止: launchctl unload $PLIST"

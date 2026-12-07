@@ -9,7 +9,6 @@ import { useGradeColors } from "@/contexts/GradeColorContext";
 import { getClassColor } from "@/lib/gradeColors";
 import {
   formatDateJP,
-  getWeekDates,
   getMondayOfWeek,
   todayISO,
   formatDate,
@@ -26,13 +25,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { X, FileText, FileSpreadsheet, Loader2, CalendarDays, CheckCircle2, AlertCircle, ExternalLink, Database, ChevronDown, ChevronUp } from "lucide-react";
+import { exportLessonLabel, initialExportWeek, exportWeekDates, exportWeekEndLabel, filterExportEntries } from "@/lib/exportDisplay";
 import { cn } from "@/lib/utils";
 import { exportTimetableExcel } from "@/lib/exportUtils";
 import { toast } from "sonner";
 import { exportTimetablePdf } from "@/lib/timetablePdfExport";
 import { exportToICS, downloadICS } from "@/lib/icsExport";
 import { useGoogleDrive } from "@/contexts/GoogleDriveContext";
-import { insertCalendarEvents, listCalendars, isTokenValid, deleteCalendarEvents, deleteCalendarEventsInRange, type CalendarEvent } from "@/lib/googleDrive";
+import { insertCalendarEvents, listCalendars, deleteCalendarEvents, deleteCalendarEventsInRange, type CalendarEvent } from "@/lib/googleDrive";
 import { useLanguage } from "@/contexts/LanguageContext";
 import type { TranslationKey } from "@/contexts/LanguageContext";
 
@@ -77,12 +77,6 @@ interface Props {
 
 // ─── Helpers ─────────────────────────────────────────────────
 
-function addDays(date: Date, days: number): Date {
-  const d = new Date(date);
-  d.setDate(d.getDate() + days);
-  return d;
-}
-
 function isoToDate(iso: string): Date {
   return new Date(iso + "T00:00:00");
 }
@@ -121,17 +115,9 @@ function buildPrintHtml(opts: PrintOptions): string {
 
   const weeksHtml = weeksToPrint.map((mondayStr, wIdx) => {
     const monday = isoToDate(mondayStr);
-    const fri = addDays(monday, 4);
-    const weekDates: string[] = [];
-    // build dates for this week
-    const days = includeSunday ? 7 : includeSaturday ? 6 : 5;
-    for (let i = 0; i < days; i++) {
-      const d = addDays(monday, i);
-      const iso = formatDate(d);
-      weekDates.push(iso);
-    }
+    const weekDates = exportWeekDates(mondayStr, effectiveEntries);
 
-    const weekLabel = `${monday.getFullYear()}年 ${monday.getMonth() + 1}月${monday.getDate()}日（月）〜 ${fri.getMonth() + 1}月${fri.getDate()}日（金）`;
+    const weekLabel = `${monday.getFullYear()}年 ${monday.getMonth() + 1}月${monday.getDate()}日（月）〜 ${exportWeekEndLabel(weekDates, "ja")}`;
 
     const headerCols = weekDates.map(date => {
       const isHoliday = holidayDates.has(date);
@@ -154,12 +140,13 @@ function buildPrintHtml(opts: PrintOptions): string {
         const isHoliday = holidayDates.has(date);
         const isFiltered = filterClass !== "__all__" && slot.class !== filterClass;
         const displayClass = isFiltered ? null : slot.class;
+        const displayLesson = isFiltered ? "" : exportLessonLabel(slot);
         const displayReason = isFiltered ? null : (slot as unknown as Record<string, unknown>).reason as string | null;
         const colors = displayClass ? getClassColor(displayClass, gradeColors) : null;
 
         let cellContent = "";
-        if (displayClass) {
-          cellContent = `<div style="font-size:10px;font-weight:bold;color:${colors?.text ?? "#333"};line-height:1.2;">${displayClass}</div>`;
+        if (displayLesson) {
+          cellContent = `<div style="font-size:10px;font-weight:bold;color:${colors?.text ?? "#333"};line-height:1.2;white-space:pre-line;">${displayLesson}</div>`;
           if (showReason && displayReason) {
             cellContent += `<div style="font-size:7px;color:#666;margin-top:1px;">${displayReason}</div>`;
           }
@@ -244,14 +231,19 @@ ${isPng ? `<script>
 export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffective, exportOverride }: Props) {
   const {
     effectiveEntries,
+    statsEntries,
     semester,
     classList,
     currentWeekMonday,
     holidays,
     currentFile,
+    exportCSV: defaultExportCSV,
+    exportEffective: defaultExportEffective,
+    exportOverride: defaultExportOverride,
   } = useTimetable();
   const { gradeColors } = useGradeColors();
-  const { isLoggedIn, login } = useGoogleDrive();
+  const { calendarConnected, loginCalendar, accountStatus } = useGoogleDrive();
+  const calendarAccount = accountStatus?.account?.id;
   const { t, language } = useLanguage();
 
   const [format, setFormat] = useState<ExportFormat>(initialTab ?? "excel");
@@ -273,7 +265,8 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
   const [gcalSummaryFormat, setGcalSummaryFormat] = useState<GCalSummaryFormat>("class_subject");
   const [gcalCalendars, setGcalCalendars] = useState<{ id: string; summary: string; primary?: boolean; backgroundColor?: string }[]>([]);
   const [gcalCalendarId, setGcalCalendarId] = useState("primary");
-  const [gcalCalendarLoaded, setGcalCalendarLoaded] = useState(false);
+  const [calendarListError, setCalendarListError] = useState("");
+  const [calendarRetry, setCalendarRetry] = useState(0);
   const [gcalDeleteProgress, setGcalDeleteProgress] = useState<GCalDeleteProgress>({
     done: 0, total: 0, deleted: 0, errors: 0, status: "idle",
   });
@@ -310,13 +303,13 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
   const weekOptions = useMemo(() => {
     return allWeeks.map(w => {
       const d = isoToDate(w);
-      const fri = addDays(d, 4);
+      const weekDates = exportWeekDates(w, effectiveEntries);
       const label = language === "ja"
-        ? `${d.getMonth() + 1}/${d.getDate()}（月）〜 ${fri.getMonth() + 1}/${fri.getDate()}（金）`
-        : `${d.getMonth() + 1}/${d.getDate()} (Mon) – ${fri.getMonth() + 1}/${fri.getDate()} (Fri)`;
+        ? `${d.getMonth() + 1}/${d.getDate()}（月）〜 ${exportWeekEndLabel(weekDates, "ja")}`
+        : `${d.getMonth() + 1}/${d.getDate()} (Mon) – ${exportWeekEndLabel(weekDates, "en")}`;
       return { value: w, label };
     });
-  }, [allWeeks, language]);
+  }, [allWeeks, language, effectiveEntries]);
   // ── Month options for select (月単位モード: 月の最初の週を代表値として使用) ──
   const monthOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -333,15 +326,12 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
       }
     }
     return opts;
-  }, [allWeeks, language]);
+  }, [allWeeks, language, effectiveEntries]);
 
-  // ── Auto-select closest week ─────────────────────────────────
-  useMemo(() => {
-    if (selectedWeekMonday || allWeeks.length === 0) return;
-    const todayMonday = formatDate(getMondayOfWeek(isoToDate(today)));
-    const closest = allWeeks.find(w => w >= todayMonday) ?? allWeeks[allWeeks.length - 1];
-    setSelectedWeekMonday(closest);
-  }, [allWeeks, today, selectedWeekMonday]);
+  // Start from the week the user is viewing, each time the export dialog opens.
+  useEffect(() => {
+    if (open) setSelectedWeekMonday(initialExportWeek(allWeeks, formatDate(currentWeekMonday)));
+  }, [open, allWeeks, currentWeekMonday]);
 
   // ── Compute weeks to export ──────────────────────────────────
   const weeksToPrint = useMemo(() => {
@@ -366,13 +356,13 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
       case "from_today_n": {
         const todayMonday = formatDate(getMondayOfWeek(isoToDate(today)));
         const idx = allWeeks.findIndex(w => w >= todayMonday);
-        const start = idx >= 0 ? idx : 0;
+        const start = idx >= 0 ? idx : allWeeks.length;
         return allWeeks.slice(start, start + fromTodayN);
       }
       case "from_today_all": {
         const todayMonday = formatDate(getMondayOfWeek(isoToDate(today)));
         const idx = allWeeks.findIndex(w => w >= todayMonday);
-        return idx >= 0 ? allWeeks.slice(idx) : allWeeks;
+        return idx >= 0 ? allWeeks.slice(idx) : [];
       }
       default:
         return allWeeks.slice(0, 1);
@@ -385,15 +375,16 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
     const sep = language === "ja" ? "〜" : "–";
     if (weeksToPrint.length === 1) {
       const d = isoToDate(weeksToPrint[0]);
-      const fri = addDays(d, 4);
-      return `${d.getMonth() + 1}/${d.getDate()}${sep}${fri.getMonth() + 1}/${fri.getDate()}`;
+      const weekDates = exportWeekDates(weeksToPrint[0], effectiveEntries);
+      const last = isoToDate(weekDates[weekDates.length - 1]);
+      return `${d.getMonth() + 1}/${d.getDate()}${sep}${last.getMonth() + 1}/${last.getDate()}`;
     }
     const first = isoToDate(weeksToPrint[0]);
-    const last = isoToDate(weeksToPrint[weeksToPrint.length - 1]);
-    const lastFri = addDays(last, 4);
+    const lastWeekDates = exportWeekDates(weeksToPrint[weeksToPrint.length - 1], effectiveEntries);
+    const lastFri = isoToDate(lastWeekDates[lastWeekDates.length - 1]);
     const suffix = language === "ja" ? `（${weeksToPrint.length}週）` : ` (${weeksToPrint.length} wk)`;
     return `${first.getMonth() + 1}/${first.getDate()}${sep}${lastFri.getMonth() + 1}/${lastFri.getDate()}${suffix}`;
-  }, [weeksToPrint, t, language]);
+  }, [weeksToPrint, t, language, effectiveEntries]);
 
   // ── Holiday map ──────────────────────────────────────────────
   const holidayDates = useMemo(() => new Set(holidays.map(h => h.date)), [holidays]);
@@ -401,8 +392,8 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
 
   // ── Entry map ────────────────────────────────────────────────
   const entryByDate = useMemo(
-    () => new Map(effectiveEntries.map(e => [e.date, e])),
-    [effectiveEntries]
+    () => new Map(statsEntries.map(e => [e.date, e])),
+    [statsEntries]
   );
 
   // ── Semester label ───────────────────────────────────────────
@@ -415,8 +406,6 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
     return termLabel;
   }, [semesterMeta, t]);
 
-  const showSaturday = false;
-  const showSunday = false;
 
   // ── Export: PDF (jsPDF直接描画) ──────────────────────────────
   const handleExportPdf = useCallback(async () => {
@@ -428,7 +417,7 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
       const defaultName = t("exp.defaultFileName");
       await exportTimetablePdf({
         weeksToPrint,
-        effectiveEntries,
+        effectiveEntries: statsEntries,
         holidays,
         gradeColors,
         filterClass,
@@ -447,7 +436,7 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
     } finally {
       setIsExporting(false);
     }
-  }, [weeksToPrint, effectiveEntries, holidays, gradeColors, filterClass, showReason, showEmptyCells, orientation, currentFile, semLabel, onClose, t]);
+  }, [weeksToPrint, statsEntries, holidays, gradeColors, filterClass, showReason, showEmptyCells, orientation, currentFile, semLabel, onClose, t]);
 
   // ── Export: Excel ────────────────────────────────────────────
   const handleExportExcel = useCallback(async () => {
@@ -458,7 +447,7 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
     try {
       const title = currentFile?.meta.title ?? t("exp.defaultFileName");
       await exportTimetableExcel(
-        effectiveEntries,
+        statsEntries,
         weeksToPrint,
         title,
         filterClass === "__all__" ? null : filterClass,
@@ -471,39 +460,32 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
     } finally {
       setIsExporting(false);
     }
-  }, [weeksToPrint, currentFile, effectiveEntries, filterClass, gradeColors, showReason, onClose, t]);
+  }, [weeksToPrint, currentFile, statsEntries, filterClass, gradeColors, showReason, onClose, t]);
   // ── Export: Google Calendar ───────────────────────────────
-  const handleLoadCalendars = useCallback(async () => {
-    if (gcalCalendarLoaded) return;
-    if (!isTokenValid()) { login(); return; }
-    try {
-      const cals = await listCalendars();
-      setGcalCalendars(cals);
-      setGcalCalendarLoaded(true);
-    } catch { /* ignore */ }
-  }, [gcalCalendarLoaded, login]);
-
-  // format=ics かつ ログイン済みになったタイミングで自動取得
-  // format 変更時にプレビュートグルをリセット（ICS はデフォルト非表示）
-  useEffect(() => {
-    setShowPreview(null);
-  }, [format]);
+  useEffect(() => { setShowPreview(null); }, [format]);
 
   useEffect(() => {
-    if (format === "ics" && isLoggedIn && !gcalCalendarLoaded) {
-      handleLoadCalendars();
-    }
-  }, [format, isLoggedIn, gcalCalendarLoaded, handleLoadCalendars]);
+    setGcalCalendarId("primary"); setShowDeleteConfirm(false); setShowDeleteSection(false);
+    setDeleteMode("tagged"); setDeleteRangeStart(""); setDeleteRangeEnd("");
+  }, [calendarAccount, calendarConnected]);
+
+  useEffect(() => {
+    setGcalCalendars([]); setCalendarListError("");
+    if (!open || format !== "ics" || !calendarConnected) return;
+    let current = true;
+    listCalendars().then(cals => { if (current) setGcalCalendars(cals); })
+      .catch(error => { if (current) setCalendarListError(error instanceof Error ? error.message : "カレンダー一覧を読み込めませんでした"); });
+    return () => { current = false; };
+  }, [open, format, calendarConnected, calendarAccount, calendarRetry]);
 
   const handleExportGCal = useCallback(async () => {
     if (!semester) return;
-    if (!isTokenValid()) { login(); return; }
+    if (!calendarConnected) { loginCalendar(); return; }
 
     const targetDates = new Set(weeksToPrint.flatMap(w => {
-      const mondayDate = typeof w === 'string' ? new Date(w + 'T00:00:00') : w;
-      return getWeekDates(mondayDate, { includeSaturday: semester.hasSaturday, includeSunday: semester.hasSunday });
+      return exportWeekDates(w, effectiveEntries);
     }));
-    const filteredEntries = effectiveEntries.filter(e => targetDates.has(e.date));
+    const filteredEntries = filterExportEntries(statsEntries, targetDates, filterClass);
 
     const DAY_NUM_TO_KEY: Record<number, string> = {
       0: "sun", 1: "mon", 2: "tue", 3: "wed", 4: "thu", 5: "fri", 6: "sat",
@@ -558,17 +540,21 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
         }
       }
     }
-    if (events.length === 0) return;
+    if (events.length === 0) {
+      toast.info(language === "ja" ? "選択した範囲・クラスに出力する授業がありません。" : "No lessons match the selected dates and class.");
+      return;
+    }
     setGcalProgress({ done: 0, total: events.length, inserted: 0, updated: 0, errors: 0, status: "running" });
     try {
       const result = await insertCalendarEvents(events, gcalCalendarId, (done, total) => {
         setGcalProgress(prev => ({ ...prev, done, total }));
       });
       setGcalProgress(prev => ({ ...prev, inserted: result.inserted, updated: result.updated, errors: result.errors, status: "done" }));
-    } catch {
+    } catch (error) {
       setGcalProgress(prev => ({ ...prev, status: "error" }));
+      toast.error(error instanceof Error ? error.message : t("exp.gcalAddError"));
     }
-  }, [weeksToPrint, semester, effectiveEntries, currentFile, gcalCalendarId, gcalSummaryFormat, login, t]);
+  }, [weeksToPrint, semester, effectiveEntries, statsEntries, currentFile, filterClass, language, gcalCalendarId, gcalSummaryFormat, calendarConnected, loginCalendar, t]);
 
   // ── Export: ICS ───────────────────────────────────────────
   const handleExportICS = useCallback(async () => {
@@ -579,10 +565,9 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
     try {
       // 選択された週のエントリをフィルタリング
       const targetDates = new Set(weeksToPrint.flatMap(w => {
-        const mondayDate = typeof w === 'string' ? new Date(w + 'T00:00:00') : w;
-        return getWeekDates(mondayDate, { includeSaturday: semester.hasSaturday, includeSunday: semester.hasSunday });
+        return exportWeekDates(w, effectiveEntries);
       }));
-      const filteredEntries = effectiveEntries.filter(e => targetDates.has(e.date));
+      const filteredEntries = filterExportEntries(statsEntries, targetDates, filterClass);
       const defaultName = t("exp.defaultFileName");
       const icsContent = exportToICS({
         entries: filteredEntries,
@@ -599,11 +584,11 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
     } finally {
       setIsExporting(false);
     }
-  }, [weeksToPrint, semester, effectiveEntries, currentFile, onClose, t]);
+  }, [weeksToPrint, semester, effectiveEntries, statsEntries, currentFile, filterClass, onClose, t]);
 
     // ── Delete from Google Calendar ─────────────────────────
   const handleDeleteGCal = useCallback(async () => {
-    if (!isTokenValid()) { login(); return; }
+    if (!calendarConnected) { loginCalendar(); return; }
     setShowDeleteConfirm(false);
     setGcalDeleteProgress({ done: 0, total: 0, deleted: 0, errors: 0, status: "running" });
     try {
@@ -628,10 +613,11 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
         );
       }
       setGcalDeleteProgress(prev => ({ ...prev, deleted: result.deleted, errors: result.errors, status: "done" }));
-    } catch {
+    } catch (error) {
       setGcalDeleteProgress(prev => ({ ...prev, status: "error" }));
+      toast.error(error instanceof Error ? error.message : "カレンダーの削除に失敗しました");
     }
-  }, [gcalCalendarId, deleteMode, deleteRangeStart, deleteRangeEnd, login]);
+  }, [gcalCalendarId, deleteMode, deleteRangeStart, deleteRangeEnd, calendarConnected, loginCalendar]);
 
   // ── Dispatch export ─────────────────────────────────────
   const handleExport = useCallback(async () => {
@@ -843,11 +829,10 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
               ) : (
                 weeksToPrint.map((mondayStr, wIdx) => {
                   const monday = isoToDate(mondayStr);
-                  const fri = addDays(monday, 4);
-                  const weekDates = getWeekDates(monday, { includeSaturday: showSaturday, includeSunday: showSunday });
+                  const weekDates = exportWeekDates(mondayStr, effectiveEntries);
                   const weekLabel = language === "ja"
-                    ? `${monday.getFullYear()}年 ${monday.getMonth() + 1}月${monday.getDate()}日（月）〜 ${fri.getMonth() + 1}月${fri.getDate()}日（金）`
-                    : `${monday.getFullYear()} ${monday.getMonth() + 1}/${monday.getDate()} (Mon) – ${fri.getMonth() + 1}/${fri.getDate()} (Fri)`;
+                    ? `${monday.getFullYear()}年 ${monday.getMonth() + 1}月${monday.getDate()}日（月）〜 ${exportWeekEndLabel(weekDates, "ja")}`
+                    : `${monday.getFullYear()} ${monday.getMonth() + 1}/${monday.getDate()} (Mon) – ${exportWeekEndLabel(weekDates, "en")}`;
 
                   return (
                     <div key={mondayStr} className={cn("week-block", wIdx < weeksToPrint.length - 1 && "mb-8")}>
@@ -915,6 +900,7 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
 
                                   const isFiltered = filterClass !== "__all__" && slot.class !== filterClass;
                                   const displayClass = isFiltered ? null : slot.class;
+                                  const displayLesson = isFiltered ? "" : exportLessonLabel(slot);
                                   const displayReason = isFiltered ? null : (slot as unknown as Record<string, unknown>).reason as string | null;
 
                                   const colors = displayClass ? getClassColor(displayClass, gradeColors) : null;
@@ -930,13 +916,13 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
                                         minHeight: "24px",
                                       }}
                                     >
-                                      {displayClass ? (
+                                      {displayLesson ? (
                                         <div>
                                           <div
-                                            className="cell-class text-[10px] font-bold leading-tight"
+                                            className="cell-class text-[10px] font-bold leading-tight whitespace-pre-line"
                                             style={{ color: colors?.text ?? "#333" }}
                                           >
-                                            {displayClass}
+                                            {displayLesson}
                                           </div>
                                           {showReason && displayReason && (
                                             <div className="cell-reason text-[8px] text-gray-500 mt-0.5">
@@ -973,11 +959,17 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
               <CalendarDays size={13} className="text-blue-400" />
               <span className="text-xs font-medium">{t("exp.gcalTitle")}</span>
             </div>
-            {!isLoggedIn ? (
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              {language === "ja"
+                ? "選択した範囲とクラスを追加・更新します。時間割で空きコマにした予定やクラス変更前の予定は、カレンダーから自動削除されません。再出力後はカレンダーで旧予定を確認してください。"
+                : "Adds or updates the selected dates and class. Cleared lessons and events from a previous class assignment are not deleted automatically. Review old events in your calendar after exporting again."}
+            </p>
+            {calendarListError && <p role="alert" className="text-xs text-destructive">{calendarListError} <button className="underline" onClick={() => setCalendarRetry(n => n + 1)}>{language === "ja" ? "再試行" : "Retry"}</button></p>}
+            {!calendarConnected ? (
               <div className="flex items-center gap-2">
                 <p className="text-xs text-muted-foreground">{t("exp.gcalLoginHint")}</p>
-                <Button size="sm" variant="outline" onClick={login} className="h-7 text-xs gap-1">
-                  {t("exp.gcalLogin")}
+                <Button size="sm" variant="outline" onClick={loginCalendar} className="h-7 text-xs gap-1">
+                  {accountStatus?.configured ? (language === "ja" ? "Googleカレンダーを連携" : "Connect Google Calendar") : t("exp.gcalLogin")}
                 </Button>
               </div>
             ) : (
@@ -1005,7 +997,6 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
                     <select
                       value={gcalCalendarId}
                       onChange={e => setGcalCalendarId(e.target.value)}
-                      onFocus={handleLoadCalendars}
                       className="text-xs bg-background border border-border rounded px-2 py-1 text-foreground flex-1 max-w-[240px]"
                     >
                       <option value="primary">{t("exp.gcalMainCalendar")}</option>
@@ -1258,15 +1249,15 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
             </div>
             <p className="text-xs text-muted-foreground">{t("exp.rawDesc")}</p>
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="outline" onClick={exportCSV} className="h-7 text-xs gap-1.5">
+              <Button size="sm" variant="outline" onClick={exportCSV ?? defaultExportCSV} className="h-7 text-xs gap-1.5">
                 <span className="font-mono text-muted-foreground text-[10px]">.csv</span>
                 {t("exp.rawCsvBtn")}
               </Button>
-              <Button size="sm" variant="outline" onClick={exportEffective} className="h-7 text-xs gap-1.5">
+              <Button size="sm" variant="outline" onClick={exportEffective ?? defaultExportEffective} className="h-7 text-xs gap-1.5">
                 <span className="font-mono text-muted-foreground text-[10px]">.json</span>
                 {t("exp.rawJsonEffective")}
               </Button>
-              <Button size="sm" variant="outline" onClick={exportOverride} className="h-7 text-xs gap-1.5">
+              <Button size="sm" variant="outline" onClick={exportOverride ?? defaultExportOverride} className="h-7 text-xs gap-1.5">
                 <span className="font-mono text-muted-foreground text-[10px]">.json</span>
                 {t("exp.rawJsonOverride")}
               </Button>
@@ -1300,9 +1291,9 @@ export function ExportDialog({ open, onClose, initialTab, exportCSV, exportEffec
                 <Button
                   size="sm"
                   onClick={handleExportGCal}
-                  disabled={!isLoggedIn || weeksToPrint.length === 0 || gcalProgress.status === "running"}
+                  disabled={!calendarConnected || weeksToPrint.length === 0 || gcalProgress.status === "running"}
                   className="gap-1.5 bg-blue-600 hover:bg-blue-700 text-white min-w-[140px] justify-center"
-                  title={!isLoggedIn ? t("exp.gcalLoginHint") : undefined}
+                  title={!calendarConnected ? t("exp.gcalLoginHint") : undefined}
                 >
                   {gcalProgress.status === "running" ? (
                     <><Loader2 size={13} className="animate-spin" />{t("exp.gcalAdding")}</>

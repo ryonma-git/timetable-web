@@ -9,40 +9,16 @@
 //   POST /unlink            ★x-sync-token 必須
 
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
+import { getSyncToken } from "./syncApi";
 import {
   driveAuthConfigured,
   hasStoredRefreshToken,
+  storedLinkTimestamp,
   buildAuthUrl,
   handleCallback,
   getServerAccessToken,
   unlink,
 } from "./driveAuth";
-
-function dataDir(): string {
-  let dir = process.cwd();
-  for (let i = 0; i < 6; i++) {
-    if (fs.existsSync(path.join(dir, "package.json"))) break;
-    const up = path.dirname(dir);
-    if (up === dir) break;
-    dir = up;
-  }
-  return process.env.SYNC_DATA_DIR || path.join(dir, ".sync-data");
-}
-
-let _token: string | null = null;
-function syncToken(): string {
-  // /api/sync と同じトークンファイルを共有する（利用者から見て「1つのトークン」でよい）
-  if (_token) return _token;
-  const tf = path.join(dataDir(), "token.txt");
-  try {
-    _token = fs.readFileSync(tf, "utf-8").trim();
-  } catch {
-    /* まだ生成されていない（sync側が先に叩かれれば作られる） */
-  }
-  return _token || "";
-}
 
 function timingSafeEqual(a: string, b: string): boolean {
   const ba = Buffer.from(a);
@@ -90,7 +66,7 @@ function driveOrigin(req: DriveRequest): string {
 }
 
 function requireAuth(req: DriveRequest): DriveResponse | null {
-  const t = syncToken();
+  const t = getSyncToken();
   if (!t || !req.token || !timingSafeEqual(req.token, t)) {
     return { status: 401, json: { error: "unauthorized" } };
   }
@@ -101,9 +77,11 @@ export async function handleDriveApi(req: DriveRequest): Promise<DriveResponse> 
   const p = req.pathname.replace(/\/+$/, "") || "/";
 
   if (req.method === "GET" && p.endsWith("/status")) {
+    const denied = requireAuth(req);
+    if (denied) return denied;
     return {
       status: 200,
-      json: { configured: driveAuthConfigured(), linked: hasStoredRefreshToken() },
+      json: { configured: driveAuthConfigured(), linked: hasStoredRefreshToken(), linkedAt: storedLinkTimestamp() },
     };
   }
 
@@ -148,7 +126,8 @@ export async function handleDriveApi(req: DriveRequest): Promise<DriveResponse> 
   if (req.method === "POST" && p.endsWith("/unlink")) {
     const denied = requireAuth(req);
     if (denied) return denied;
-    await unlink();
+    try { await unlink(); }
+    catch { return { status: 500, json: { error: "unlink_failed" } }; }
     return { status: 200, json: { ok: true } };
   }
 
@@ -162,12 +141,13 @@ export function normalizeDrivePath(url: string): string {
 }
 
 function page(title: string, message: string): string {
+  const escape = (s: string) => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
   return `<!doctype html><html lang="ja"><meta charset="utf-8">
-<title>${title}</title>
+<title>${escape(title)}</title>
 <body style="font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f8f8f8">
   <div style="text-align:center;max-width:24rem;padding:2rem">
-    <h1 style="font-size:1.1rem">${title}</h1>
-    <p style="color:#555;font-size:0.9rem">${message}</p>
+    <h1 style="font-size:1.1rem">${escape(title)}</h1>
+    <p style="color:#555;font-size:0.9rem">${escape(message)}</p>
   </div>
 </body></html>`;
 }

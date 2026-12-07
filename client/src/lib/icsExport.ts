@@ -11,10 +11,8 @@ function toICSDateTimeUTC(dateStr: string, timeStr: string): string {
   // JST（UTC+9）として扱い、UTCに変換
   const [y, mo, d] = dateStr.split("-").map(Number);
   const [h, mi] = timeStr.split(":").map(Number);
-  const jst = new Date(y, mo - 1, d, h, mi, 0);
-  const utc = new Date(jst.getTime() - 9 * 60 * 60 * 1000);
-  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
-  return `${utc.getFullYear()}${pad(utc.getMonth() + 1)}${pad(utc.getDate())}T${pad(utc.getHours())}${pad(utc.getMinutes())}00Z`;
+  const utc = new Date(Date.UTC(y, mo - 1, d, h - 9, mi, 0));
+  return utc.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
 }
 
 // ICS日付フォーマット（終日イベント用）: YYYYMMDD
@@ -24,12 +22,13 @@ function toICSDate(dateStr: string): string {
 
 // UIDを生成
 function generateUID(dateStr: string, period: number, className: string): string {
-  return `timetable-${dateStr}-p${period}-${className.replace(/\s/g, "_")}@timetable-app`;
+  return `timetable-${dateStr}-p${period}-${encodeURIComponent(className)}@timetable-app`;
 }
 
 // ICS文字列のエスケープ
 function escapeICS(str: string): string {
   return str
+    .replace(/\r\n?/g, "\n")
     .replace(/\\/g, "\\\\")
     .replace(/;/g, "\\;")
     .replace(/,/g, "\\,")
@@ -101,7 +100,7 @@ export function exportToICS(options: ICSExportOptions): string {
     `PRODID:-//Timetable Manager//JP`,
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
-    `X-WR-CALNAME:${escapeICS(title)}`,
+    foldLine(`X-WR-CALNAME:${escapeICS(title)}`),
     `X-WR-TIMEZONE:Asia/Tokyo`,
   ];
 
@@ -129,15 +128,15 @@ export function exportToICS(options: ICSExportOptions): string {
       const descParts: string[] = [];
       if (period.reason) descParts.push(`備考: ${period.reason}`);
       descParts.push(`${periodNum}限`);
-      const description = descParts.join("\\n");
+      const description = descParts.join("\n");
 
       const uid = generateUID(dateStr, periodNum, `${className}-${subjectName}`);
 
-      lines.push("BEGIN:VEVENT");
-      lines.push(`UID:${uid}`);
-      lines.push(`DTSTAMP:${dtstamp}`);
-
       const timeSlot = hasTimes ? getPeriodTime(dateStr, periodNum) : null;
+      if (!timeSlot && !fallbackToAllDay) continue;
+      lines.push("BEGIN:VEVENT");
+      lines.push(foldLine(`UID:${uid}`));
+      lines.push(`DTSTAMP:${dtstamp}`);
       if (timeSlot) {
         const { start, end } = timeSlot;
         lines.push(`DTSTART:${toICSDateTimeUTC(dateStr, start)}`);
@@ -156,7 +155,7 @@ export function exportToICS(options: ICSExportOptions): string {
 
       lines.push(foldLine(`SUMMARY:${escapeICS(summary)}`));
       if (description) {
-        lines.push(foldLine(`DESCRIPTION:${description}`));
+        lines.push(foldLine(`DESCRIPTION:${escapeICS(description)}`));
       }
       lines.push(`CATEGORIES:時間割`);
       lines.push("END:VEVENT");

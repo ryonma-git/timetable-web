@@ -22,17 +22,13 @@
 //      （LaunchAgent の plist の EnvironmentVariables に追記するのが簡単）。
 //   5. アプリの「スマホ連動」設定などから「サーバー経由でログイン」を実行（別途UI予定）。
 
+import { googleServiceScopes } from "../shared/googleServices.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
-const SCOPES = [
-  "https://www.googleapis.com/auth/drive.appdata",
-  "https://www.googleapis.com/auth/drive.file",
-  "https://www.googleapis.com/auth/calendar.events",
-  "https://www.googleapis.com/auth/calendar.readonly",
-].join(" ");
+const SCOPES = [...googleServiceScopes.drive, ...googleServiceScopes.calendar].join(" ");
 
 function dataDir(): string {
   let dir = process.cwd();
@@ -53,13 +49,13 @@ interface StoredToken {
 }
 
 // authorization code フロー用の一時 state（CSRF対策・callbackに認証ヘッダを付けられないため）
-const pendingStates = new Map<string, number>(); // state -> 発行時刻(ms)
+const pendingStates = new Map<string, { issuedAt: number; redirectUri: string }>();
 const STATE_TTL_MS = 10 * 60 * 1000;
 
 function cleanupStates() {
   const now = Date.now();
-  pendingStates.forEach((t, s) => {
-    if (now - t > STATE_TTL_MS) pendingStates.delete(s);
+  pendingStates.forEach((pending, s) => {
+    if (now - pending.issuedAt > STATE_TTL_MS) pendingStates.delete(s);
   });
 }
 
@@ -68,13 +64,23 @@ export function driveAuthConfigured(): boolean {
 }
 
 export function hasStoredRefreshToken(): boolean {
-  return fs.existsSync(TOKEN_FILE());
+  return storedLinkTimestamp() !== null;
+}
+
+export function storedLinkTimestamp(): string | null {
+  try {
+    const stored = JSON.parse(fs.readFileSync(TOKEN_FILE(), "utf-8")) as Partial<StoredToken>;
+    return typeof stored.refresh_token === "string" && !!stored.refresh_token && typeof stored.savedAt === "string"
+      ? stored.savedAt : null;
+  } catch {
+    return null;
+  }
 }
 
 export function buildAuthUrl(redirectUri: string): { url: string; state: string } {
   cleanupStates();
   const state = crypto.randomBytes(16).toString("hex");
-  pendingStates.set(state, Date.now());
+  pendingStates.set(state, { issuedAt: Date.now(), redirectUri });
   const params = new URLSearchParams({
     client_id: process.env.GOOGLE_CLIENT_ID!,
     redirect_uri: redirectUri,
@@ -92,77 +98,105 @@ export async function handleCallback(
   state: string,
   redirectUri: string
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  cleanupStates();
-  if (!pendingStates.has(state)) {
-    return { ok: false, error: "state が無効です（時間切れ、または不正なアクセス）" };
-  }
-  pendingStates.delete(state);
+  try {
+    cleanupStates();
+    const pending = pendingStates.get(state);
+    if (!pending || pending.redirectUri !== redirectUri) {
+      return { ok: false, error: "state が無効です（時間切れ、または不正なアクセス）" };
+    }
+    pendingStates.delete(state);
 
-  const res = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      code,
-      client_id: process.env.GOOGLE_CLIENT_ID!,
-      client_secret: process.env.GOOGLE_CLIENT_SECRET!,
-      redirect_uri: redirectUri,
-      grant_type: "authorization_code",
-    }),
-  });
-  if (!res.ok) {
-    return { ok: false, error: `トークン交換に失敗しました (HTTP ${res.status}): ${await res.text()}` };
+    const res = await fetch("https://oauth2.googleapis.com/token", {
+      signal: AbortSignal.timeout(10000),
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code,
+        client_id: process.env.GOOGLE_CLIENT_ID!,
+        client_secret: process.env.GOOGLE_CLIENT_SECRET!,
+        redirect_uri: redirectUri,
+        grant_type: "authorization_code",
+      }),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `Googleとの認証に失敗しました (HTTP ${res.status})。連携をやり直してください。` };
+    }
+    const json = (await res.json()) as { refresh_token?: string; error?: string };
+    if (!json.refresh_token) {
+      // 既に一度 consent 済みだと refresh_token が返らないことがある。
+      // prompt=consent を付けているので通常は発行されるはず。
+      return {
+        ok: false,
+        error: "refresh_token が発行されませんでした。Googleアカウントの連携済みアプリ一覧から一度アクセスを削除し、やり直してください。",
+      };
+    }
+    const dir = dataDir();
+    await fsp.mkdir(dir, { recursive: true });
+    const stored: StoredToken = { refresh_token: json.refresh_token, savedAt: new Date().toISOString() };
+    const temporary = `${TOKEN_FILE()}.${crypto.randomUUID()}.tmp`;
+    try {
+      await fsp.writeFile(temporary, JSON.stringify(stored), { encoding: "utf-8", mode: 0o600 });
+      await fsp.rename(temporary, TOKEN_FILE());
+    } finally {
+      await fsp.unlink(temporary).catch(() => {});
+    }
+    cached = null;
+    credentialGeneration += 1;
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "Googleへの接続または認証情報の保存に失敗しました。サーバーの接続と保存先を確認して、連携をやり直してください。" };
   }
-  const json = (await res.json()) as { refresh_token?: string; error?: string };
-  if (!json.refresh_token) {
-    // 既に一度 consent 済みだと refresh_token が返らないことがある。
-    // prompt=consent を付けているので通常は発行されるはず。
-    return {
-      ok: false,
-      error: "refresh_token が発行されませんでした。Googleアカウントの連携済みアプリ一覧から一度アクセスを削除し、やり直してください。",
-    };
-  }
-  const dir = dataDir();
-  await fsp.mkdir(dir, { recursive: true });
-  const stored: StoredToken = { refresh_token: json.refresh_token, savedAt: new Date().toISOString() };
-  await fsp.writeFile(TOKEN_FILE(), JSON.stringify(stored), "utf-8");
-  return { ok: true };
 }
 
 // メモリ上に短命キャッシュ（毎リクエストGoogleを叩かない）
 let cached: { access_token: string; expiresAt: number } | null = null;
+let credentialGeneration = 0;
 
 export async function getServerAccessToken(): Promise<
   { ok: true; access_token: string; expires_in: number } | { ok: false; error: string }
 > {
-  if (!driveAuthConfigured()) return { ok: false, error: "not_configured" };
-  if (cached && cached.expiresAt > Date.now() + 30_000) {
-    return { ok: true, access_token: cached.access_token, expires_in: Math.floor((cached.expiresAt - Date.now()) / 1000) };
-  }
-  let stored: StoredToken;
   try {
-    stored = JSON.parse(await fsp.readFile(TOKEN_FILE(), "utf-8"));
+    const generation = credentialGeneration;
+    if (!driveAuthConfigured()) return { ok: false, error: "not_configured" };
+    if (cached && cached.expiresAt > Date.now() + 30_000) {
+      return { ok: true, access_token: cached.access_token, expires_in: Math.floor((cached.expiresAt - Date.now()) / 1000) };
+    }
+    let stored: StoredToken;
+    try {
+      stored = JSON.parse(await fsp.readFile(TOKEN_FILE(), "utf-8"));
+    } catch {
+      return { ok: false, error: "not_linked" };
+    }
+    const res = await fetch("https://oauth2.googleapis.com/token", {
+      signal: AbortSignal.timeout(10000),
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        refresh_token: stored.refresh_token,
+        client_id: process.env.GOOGLE_CLIENT_ID!,
+        client_secret: process.env.GOOGLE_CLIENT_SECRET!,
+        grant_type: "refresh_token",
+      }),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `refresh_failed (HTTP ${res.status})` };
+    }
+    const json = (await res.json()) as { access_token: string; expires_in: number };
+    if (typeof json.access_token !== "string" || !json.access_token || !Number.isFinite(json.expires_in) || json.expires_in <= 0) {
+      return { ok: false, error: "invalid_token_response" };
+    }
+    if (generation !== credentialGeneration) return { ok: false, error: "link_changed" };
+    cached = { access_token: json.access_token, expiresAt: Date.now() + json.expires_in * 1000 };
+    return { ok: true, access_token: json.access_token, expires_in: json.expires_in };
   } catch {
-    return { ok: false, error: "not_linked" };
+    return { ok: false, error: "google_unreachable" };
   }
-  const res = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      refresh_token: stored.refresh_token,
-      client_id: process.env.GOOGLE_CLIENT_ID!,
-      client_secret: process.env.GOOGLE_CLIENT_SECRET!,
-      grant_type: "refresh_token",
-    }),
-  });
-  if (!res.ok) {
-    return { ok: false, error: `refresh_failed (HTTP ${res.status})` };
-  }
-  const json = (await res.json()) as { access_token: string; expires_in: number };
-  cached = { access_token: json.access_token, expiresAt: Date.now() + json.expires_in * 1000 };
-  return { ok: true, access_token: json.access_token, expires_in: json.expires_in };
 }
 
 export async function unlink(): Promise<void> {
+  credentialGeneration += 1;
   cached = null;
-  await fsp.unlink(TOKEN_FILE()).catch(() => {});
+  await fsp.unlink(TOKEN_FILE()).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
 }

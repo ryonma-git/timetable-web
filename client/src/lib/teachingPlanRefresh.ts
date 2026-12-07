@@ -5,6 +5,8 @@
 // API が無い環境（静的配信のみ等）では available=false を返し、UI は
 // 「この環境では取得を実行できません」と案内する（公開デモでの誤操作防止）。
 
+import { getSyncConfig } from "./timetableSync";
+
 export type RefreshMethod = "auto" | "browser" | "login" | "school_request";
 
 // status:
@@ -54,11 +56,15 @@ async function getJson(pathname: string, timeoutMs = 200_000): Promise<unknown> 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(`${API}/${pathname}`, { signal: ctrl.signal, cache: "no-store" });
+    const config = getSyncConfig();
+    const res = await fetch(`${config.serverUrl}${API}/${pathname}`, { signal: ctrl.signal, cache: "no-store",
+      method: pathname === "run" ? "POST" : "GET", headers: config.token ? { "x-sync-token": config.token } : {},
+    });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       const err = (body as { error?: string }).error || `HTTP ${res.status}`;
-      throw new Error(err === "engine_unavailable" ? "engine_unavailable" : err);
+      throw new Error(err === "unauthorized" ? "取得機能は個人サーバーの管理者用です。端末共有の接続トークンを設定してください。"
+        : err === "refresh_failed" ? "指導計画の取得に失敗しました。サーバーの接続状態を確認してください。" : err);
     }
     return body;
   } finally {

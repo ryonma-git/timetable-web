@@ -1,46 +1,37 @@
 import express from "express";
+import { localPhone } from "./localPhone";
+import { accountHttp } from "./accountHttp";
+import { localAiMiddleware } from "./localAiMiddleware";
+import { handlePersonalOpenAI } from "./personalOpenAI";
 import { createServer } from "http";
 import path from "path";
-import fsp from "node:fs/promises";
-import zlib from "node:zlib";
 import { fileURLToPath } from "url";
-import { handleRefresh, actionFromPath } from "./refreshEngine";
-import { handleSync } from "./syncApi";
+import { handleRefreshRequest, actionFromPath } from "./refreshEngine";
+import { handleSync, isLocalBootstrapRequest } from "./syncApi";
+import { applySyncCors } from "./syncCors";
 import { handleDriveApi, normalizeDrivePath } from "./driveApi";
+import { compressedStatic } from "./staticAssets";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const MIME: Record<string, string> = {
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".html": "text/html; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".map": "application/json; charset=utf-8",
-};
-function contentTypeFor(p: string): string {
-  const ext = p.slice(p.lastIndexOf("."));
-  return MIME[ext] ?? "application/octet-stream";
-}
-
-function isLoopback(ip?: string): boolean {
-  if (!ip) return false;
-  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
-}
-
 async function startServer() {
   const app = express();
   const server = createServer(app);
+  app.use("/api/local-phone", localPhone);
+  app.use("/api/account", accountHttp);
+  app.use("/api/local-ai", localAiMiddleware);
+  app.use("/api/ai/openai", handlePersonalOpenAI);
 
-  // 年間指導計画「取得ブラウザ」API（本番）。scripts/ が同梱されている場合に動作。
-  app.get("/api/refresh/:action", async (req, res) => {
+  // Authenticate administrative operations before starting any external acquisition.
+  app.use(["/api/sync", "/api/drive", "/api/refresh"], (req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (!applySyncCors(req, res, req.originalUrl, `${req.protocol}://${req.get("host")}`)) next();
+  });
+  app.all("/api/refresh/:action", async (req, res) => {
     const action = actionFromPath(`/${req.params.action}`);
-    if (!action) {
-      res.status(404).json({ ok: false, error: "unknown_action" });
-      return;
-    }
-    const { status, json } = await handleRefresh(action);
+    if (!action) { res.status(404).json({ ok: false, error: "unknown_action" }); return; }
+    const { status, json } = await handleRefreshRequest({ action, method: req.method, token: req.header("x-sync-token") || null });
     res.status(status).json(json);
   });
 
@@ -56,7 +47,7 @@ async function startServer() {
       method: req.method,
       pathname: req.path || "/",
       token: (req.header("x-sync-token") as string) || null,
-      isLocal: isLoopback(req.socket.remoteAddress || undefined),
+      isLocal: isLocalBootstrapRequest(req.socket.remoteAddress, req.headers),
       body: async () => req.body ?? null,
     });
     if (status === 204) {
@@ -100,37 +91,7 @@ async function startServer() {
       ? path.resolve(__dirname, "public")
       : path.resolve(__dirname, "..", "dist", "public");
 
-  // gzip 圧縮（依存を増やさず Node 標準の zlib で実装）。
-  // メインJSが約3MBあり、無圧縮だとスマホでの初回読み込みが実用に耐えないため。
-  // 圧縮済みを .gz としてディスクにキャッシュし、2回目以降は即返す。
-  const GZIP_TARGET = /\.(js|css|html|json|svg|map)$/i;
-  app.use(async (req, res, next) => {
-    if (req.method !== "GET" || !GZIP_TARGET.test(req.path)) return next();
-    if (!/\bgzip\b/.test(req.headers["accept-encoding"] || "")) return next();
-    const filePath = path.join(staticPath, req.path);
-    try {
-      const st = await fsp.stat(filePath);
-      if (!st.isFile()) return next();
-      const gzPath = `${filePath}.gz`;
-      let gzStat = await fsp.stat(gzPath).catch(() => null);
-      if (!gzStat || gzStat.mtimeMs < st.mtimeMs) {
-        const raw = await fsp.readFile(filePath);
-        await fsp.writeFile(gzPath, zlib.gzipSync(raw, { level: 6 }));
-        gzStat = await fsp.stat(gzPath);
-      }
-      res.setHeader("Content-Encoding", "gzip");
-      res.setHeader("Vary", "Accept-Encoding");
-      res.setHeader("Content-Type", contentTypeFor(req.path));
-      // 内容ハッシュ付きのビルド成果物は不変なので長期キャッシュ
-      if (/\/assets\//.test(req.path)) {
-        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-      }
-      res.sendFile(gzPath);
-      return;
-    } catch {
-      return next();
-    }
-  });
+  app.use(compressedStatic(staticPath));
 
   app.use(express.static(staticPath));
 
