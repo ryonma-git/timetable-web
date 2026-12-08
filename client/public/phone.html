@@ -11,7 +11,7 @@
     // Strip the fragment before loading any resources. Never put a key in a query or request.
     function takeFragment() {
       const value = location.hash.slice(1);
-      if (location.hash) history.replaceState(null, "", location.pathname);
+      if (location.hash) history.replaceState(null, "", location.pathname + location.search);
       return value;
     }
     let initialCode = takeFragment();
@@ -23,6 +23,8 @@
     body { margin:0; background:#f4f7fa; color:var(--ink); font:16px/1.55 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif; font-variant-numeric:tabular-nums }
     main { width:min(100%,36rem); margin:auto; padding:max(18px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) max(28px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)) }
     [hidden] { display:none!important }
+    .row:has(> #language) { flex-wrap:wrap }
+    #language { margin-left:auto }
     h1,h2,p { margin:0 }
     h1 { display:flex; align-items:center; gap:10px; font-size:23px; letter-spacing:.04em }
     h2 { font-size:19px }
@@ -89,6 +91,7 @@
 <main>
   <header class="row between">
     <h1><span class="icon"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M9 10v11m6-11v11M3 15h18"/></svg></span>時間割</h1>
+    <button id="language" type="button" lang="en">English</button>
     <button id="refresh" class="row" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>更新</button>
   </header>
   <section id="connect" class="panel">
@@ -138,6 +141,33 @@
   "use strict";
   const $ = id => document.getElementById(id);
   const storageKey = "timetable.phone.reader.v1";
+  const prefKey = "timetable.phone.language";
+  let pref;
+  try { pref = localStorage.getItem(prefKey); } catch {}
+  const requested = new URLSearchParams(location.search).get("lang");
+  const en = (["en","ja"].includes(requested) ? requested : pref || navigator.language.split("-")[0]) === "en";
+  const tr = (ja, english) => en ? english : ja;
+  if (en) {
+    document.documentElement.lang = "en";
+    const labels = {"時間割を見る": "View timetable", "時間割": "Timetable", "更新": "Refresh", "Macの時間割を見る": "Open the shared timetable", "Macに表示されたQRコードをiPhoneのカメラで読み取ってください。連携コードを貼り付けても開けます。": "Scan the QR code on the Mac with your iPhone camera, or paste the access code below.", "連携コード": "Access code", "tt1. から始まるコード": "Code starting with tt1.", "時間割を開く": "Open timetable", "日付を選択": "Choose a date", "今日": "Today", "前の週": "Previous week", "次の週": "Next week", "このiPhoneに保存": "Save on this iPhone", "接続を解除": "Disconnect"};
+    document.title = labels[document.title];
+    for (const el of document.querySelectorAll("main *")) {
+      for (const node of el.childNodes) {
+        if (node.nodeType === 3 && labels[node.data.trim()]) node.data = labels[node.data.trim()];
+      }
+      for (const attr of ["aria-label","placeholder"]) {
+        if (labels[el.getAttribute(attr)]) el.setAttribute(attr, labels[el.getAttribute(attr)]);
+      }
+    }
+    $("language").textContent = "日本語";
+    $("language").lang = "ja";
+  }
+  $("language").onclick = () => {
+    const next = en ? "ja" : "en";
+    try { localStorage.setItem(prefKey, next); } catch {}
+    location.replace(location.pathname + "?lang=" + next + (code ? "#" + code : ""));
+  };
+  const fmt = (date, options) => date.toLocaleDateString("en-US", {timeZone:"UTC", ...options});
   const dayMs = 86400000;
   const weekdays = "日月火水木金土";
   const japan = (date = Date.now()) => new Date(date + 9 * 3600000);
@@ -164,8 +194,8 @@
   function showPrivacy() {
     const saved = code === savedCode();
     $("save").hidden = saved || !days.size;
-    $("privacy").textContent = saved ? "このブラウザに連携コードを保存済みです。接続を解除すると削除されます。"
-      : "閲覧専用です。次回もこのブラウザから開くには、個人用の端末にだけ連携コードを保存してください。";
+    $("privacy").textContent = saved ? tr("このブラウザに連携コードを保存済みです。接続を解除すると削除されます。", "Your access code is saved in this browser. Disconnect to remove it.")
+      : tr("閲覧専用です。次回もこのブラウザから開くには、個人用の端末にだけ連携コードを保存してください。", "This timetable is read-only. To open it again in this browser, save the code on your personal device only.");
   }
   function reset() {
     if (pending) pending.abort();
@@ -182,7 +212,7 @@
   function disconnect(message = "", forget = true) {
     if (forget && code && savedCode() === code) {
       try { localStorage.removeItem(storageKey); }
-      catch { message = "保存したコードを消去できませんでした。ブラウザのサイトデータを確認してください。"; }
+      catch { message = tr("保存したコードを消去できませんでした。ブラウザのサイトデータを確認してください。", "Could not remove the saved code. Check your browser’s website data."); }
     }
     reset();
     $("problem").textContent = message;
@@ -190,13 +220,13 @@
   }
   function connect(value) {
     const raw = parse(value);
-    if (!raw) return disconnect("連携コードの形式を確認してください。", false);
+    if (!raw) return disconnect(tr("連携コードの形式を確認してください。", "Check the access code and try again."), false);
     reset();
     code = raw;
     $("connect").hidden = true;
     $("refresh").hidden = $("viewer").hidden = false;
     showPrivacy();
-    status("時間割を確認しています…");
+    status(tr("時間割を確認しています…", "Checking the timetable…"));
     refresh();
   }
 
@@ -210,7 +240,7 @@
       const target = iso(stamp + delta * dayMs);
       choose(target < first ? first : target > last ? last : target);
     };
-    $("month").textContent = current.getUTCFullYear() + "年" + (current.getUTCMonth() + 1) + "月";
+    $("month").textContent = en ? fmt(current,{month:"long",year:"numeric"}) : current.getUTCFullYear() + "年" + (current.getUTCMonth() + 1) + "月";
     $("prev").disabled = iso(monday) <= first;
     $("next").disabled = iso(monday + 7 * dayMs) > last;
     $("prev").onclick = () => step(-7);
@@ -219,9 +249,9 @@
     for (let i = 0; i < 7; i++) {
       const day = new Date(monday + dayMs * i), key = iso(day);
       const button = element("button", "");
-      const dow = weekdays[day.getUTCDay()];
+      const dow = en ? fmt(day,{weekday:"short"}) : weekdays[day.getUTCDay()];
       button.append(element("span", dow), String(day.getUTCDate()));
-      button.setAttribute("aria-label", (day.getUTCMonth()+1) + "月" + day.getUTCDate() + "日 " + dow + "曜日");
+      button.setAttribute("aria-label", en ? fmt(day,{weekday:"long",month:"long",day:"numeric"}) : (day.getUTCMonth()+1) + "月" + day.getUTCDate() + "日 " + dow + "曜日");
       button.setAttribute("aria-pressed", String(key === selected));
       if (key === today()) button.setAttribute("aria-current", "date");
       button.disabled = !days.has(key);
@@ -234,12 +264,12 @@
     const day = days.get(selected), date = new Date(selected);
     const minute = clock(japan());
     lastMinute = minute;
-    $("date").textContent = (date.getUTCMonth()+1) + "月" + date.getUTCDate() + "日（" + weekdays[date.getUTCDay()] + "）";
-    $("count").textContent = day?.lessons.length ? day.lessons.length + "コマ" : "";
+    $("date").textContent = en ? fmt(date,{weekday:"short",month:"short",day:"numeric"}) : (date.getUTCMonth()+1) + "月" + date.getUTCDate() + "日（" + weekdays[date.getUTCDay()] + "）";
+    $("count").textContent = day?.lessons.length ? day.lessons.length + tr("コマ",day.lessons.length === 1 ? " lesson" : " lessons") : "";
     $("label").textContent = day?.label || "";
     $("lessons").replaceChildren();
     if (!day?.lessons.length) {
-      const empty = element("p", day ? "授業の予定はありません" : "表示期間外です。Macで時間割を開いてください。");
+      const empty = element("p", day ? tr("授業の予定はありません", "No lessons scheduled") : tr("表示期間外です。Macで時間割を開いてください。", "This date is outside the shared range. Open the timetable on the Mac to update it."));
       empty.id = "empty";
       $("lessons").append(empty);
       return;
@@ -256,8 +286,8 @@
       name.append(subject);
       if (lesson.place) name.append(element("small", lesson.place));
       const time = element("div", [lesson.start, lesson.end].filter(Boolean).join(" – "), "time");
-      if (active) time.append(element("span", "授業中", "tag"));
-      row.append(element("span", lesson.period + "限", "period"), name, time);
+      if (active) time.append(element("span", tr("授業中", "In progress"), "tag"));
+      row.append(element("span", en ? "P" + lesson.period : lesson.period + "限", "period"), name, time);
       $("lessons").append(row);
     }
   }
@@ -298,15 +328,15 @@
         headers, signal:request.signal, cache:"no-store", credentials:"omit", redirect:"error",
       });
       if (request !== pending) return;
-      if (response.status === 401) return disconnect("接続が解除されたか、コードが無効です。Macで新しいQRコードを表示してください。");
-      if (response.status === 204) return status("Macからの最初の送信を待っています。");
+      if (response.status === 401) return disconnect(tr("接続が解除されたか、コードが無効です。Macで新しいQRコードを表示してください。", "Access has ended or the code is invalid. Ask for a new QR code from the Mac."));
+      if (response.status === 204) return status(tr("Macからの最初の送信を待っています。", "Waiting for the first update from the Mac."));
       if (response.status === 200) {
         received = true;
         const data = await response.json();
         const nextDays = await decrypt(raw, data.box);
         if (request !== pending) return;
         const saved = japan(Date.parse(data.savedAt));
-        $("stamp").textContent = "最終反映 " + (saved.getUTCMonth()+1) + "/" + saved.getUTCDate() + " " + clock(saved) + "（日本時間）";
+        $("stamp").textContent = tr("最終反映 ", "Last updated ") + (saved.getUTCMonth()+1) + "/" + saved.getUTCDate() + " " + clock(saved) + tr("（日本時間）", " JST");
         days = nextDays;
         etag = response.headers.get("ETag") || "";
         lastToday = today();
@@ -314,11 +344,11 @@
         $("schedule").hidden = false;
         showPrivacy();
       } else if (response.status !== 304 || !days.size) throw new Error("http");
-      status("接続中　" + clock(japan()) + " 確認済み", "live");
+      status(tr("接続中　","Connected · Last checked ") + clock(japan()) + tr(" 確認済み"," JST"), "live");
     } catch {
       if (request !== pending) return;
-      if (received) status("時間割を読み取れません。連携コードを確認してください。", "warning");
-      else status(days.size ? "再接続中です。前回の時間割を表示しています。" : "接続できません。自動で再試行します。", "warning");
+      if (received) status(tr("時間割を読み取れません。連携コードを確認してください。", "Could not read the timetable. Check your access code."), "warning");
+      else status(days.size ? tr("再接続中です。前回の時間割を表示しています。", "Reconnecting. Showing the last timetable received.") : tr("接続できません。自動で再試行します。", "Could not connect. Retrying automatically."), "warning");
     } finally {
       clearTimeout(timeout);
       if (pending === request) pending = null;
@@ -331,11 +361,11 @@
       localStorage.setItem(storageKey, code);
       $("notice").textContent = "";
       showPrivacy();
-    } catch { $("notice").textContent = "保存できませんでした。この画面では引き続き確認できます。"; }
+    } catch { $("notice").textContent = tr("保存できませんでした。この画面では引き続き確認できます。", "Could not save the code. You can still view the timetable here."); }
   };
   $("disconnect").onclick = () => disconnect();
   $("today").onclick = () => choose(today());
-  $("refresh").onclick = () => { if (!pending) status("更新しています…"); refresh(); };
+  $("refresh").onclick = () => { if (!pending) status(tr("更新しています…", "Refreshing…")); refresh(); };
   window.addEventListener("hashchange", () => { const value = takeFragment(); if (value) connect(value); });
   window.addEventListener("storage", event => {
     if ((event.key === storageKey && event.oldValue === code) || event.key === null) disconnect("", false);
