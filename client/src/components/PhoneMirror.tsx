@@ -126,7 +126,9 @@ export function PhoneMirror() {
           {code && !link.revoking && <div className="text-sm text-center">
             <p>アプリの「ライブ」で読み取るか、<br/>iPhoneのカメラで読み取ってSafariで開きます。</p>
             <div className="mx-auto w-fit p-3 bg-white"><QRCodeSVG value={"https://ryonma-timetable.vercel.app/phone.html#" + code} size={208} level="M" marginSize={4} /></div>
-            <p className="text-xs text-amber-800">コードを知っている人は閲覧できます。共有はお控えください。</p>
+            <p>閲覧コード</p>
+            <code dir="ltr" className="block select-all break-all rounded bg-slate-100 p-2 text-left font-mono text-sm">{code}</code>
+            <p className="text-xs text-amber-800">このコードを受け取った人は時間割を閲覧できます。</p>
             <Button variant="link" size="sm" onClick={() => navigator.clipboard.writeText(code).then(() => toast.success("閲覧コードをコピーしました")).catch(() => toast.error("QRコードを読み取ってください"))}>閲覧コードをコピー</Button>
           </div>}
           <p role="status" className="text-sm text-muted-foreground">{label}{saved && !link.revoking && "　最終送信 " + new Date(saved).toLocaleString("ja-JP")}</p>

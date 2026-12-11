@@ -83,6 +83,9 @@
     footer p { font-size:13px; color:var(--quiet); line-height:1.8 }
     footer .row { margin-top:5px; flex-wrap:wrap }
     #save { padding:0 13px; background:var(--tint) }
+    #share-code { margin-top:12px }
+    #share-code summary { cursor:pointer; color:var(--blue); padding:10px 0 }
+    #reader-code { display:block; overflow-wrap:anywhere; user-select:all; -webkit-user-select:all; padding:10px; background:white }
     #disconnect { margin-left:auto; color:#964133 }
     @media(max-width:355px) { .lesson { padding:12px 8px; gap:7px; grid-template-columns:36px minmax(0,1fr) auto } .lesson .time { font-size:12px } }
   </style>
@@ -131,6 +134,10 @@
         <button id="save" hidden>このiPhoneに保存</button>
         <button id="disconnect">接続を解除</button>
       </div>
+      <details id="share-code" hidden>
+        <summary id="share-title">別の端末に閲覧コードを表示</summary>
+        <code id="reader-code" dir="ltr"></code>
+      </details>
       <p id="notice" role="alert"></p>
     </footer>
   </section>
@@ -149,6 +156,7 @@
   const tr = (ja, english) => en ? english : ja;
   if (en) {
     document.documentElement.lang = "en";
+    $("share-title").textContent = "Show access code for another device";
     const labels = {"時間割を見る": "View timetable", "時間割": "Timetable", "更新": "Refresh", "Macの時間割を見る": "Open the shared timetable", "Macに表示されたQRコードをiPhoneのカメラで読み取ってください。連携コードを貼り付けても開けます。": "Scan the QR code on the Mac with your iPhone camera, or paste the access code below.", "連携コード": "Access code", "tt1. から始まるコード": "Code starting with tt1.", "時間割を開く": "Open timetable", "日付を選択": "Choose a date", "今日": "Today", "前の週": "Previous week", "次の週": "Next week", "このiPhoneに保存": "Save on this iPhone", "接続を解除": "Disconnect"};
     document.title = labels[document.title];
     for (const el of document.querySelectorAll("main *")) {
@@ -192,6 +200,7 @@
     if ($("status").textContent !== text) $("status").textContent = text;
   }
   function showPrivacy() {
+    $("share-code").hidden = !days.size;
     const saved = code === savedCode();
     $("save").hidden = saved || !days.size;
     $("privacy").textContent = saved ? tr("このブラウザに連携コードを保存済みです。接続を解除すると削除されます。", "Your access code is saved in this browser. Disconnect to remove it.")
@@ -203,6 +212,9 @@
     code = etag = "";
     selected = lastToday = lastMinute = null;
     days.clear();
+    $("share-code").open = false;
+    $("share-code").hidden = true;
+    $("reader-code").textContent = "";
     $("schedule").hidden = $("refresh").hidden = $("viewer").hidden = true;
     $("connect").hidden = false;
     $("lessons").replaceChildren();
@@ -362,6 +374,9 @@
       $("notice").textContent = "";
       showPrivacy();
     } catch { $("notice").textContent = tr("保存できませんでした。この画面では引き続き確認できます。", "Could not save the code. You can still view the timetable here."); }
+  };
+  $("share-code").ontoggle = () => {
+    $("reader-code").textContent = $("share-code").open && days.size ? code : "";
   };
   $("disconnect").onclick = () => disconnect();
   $("today").onclick = () => choose(today());
